@@ -1,0 +1,41 @@
+name: Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        DISTRO: [
+          { "tag": "jammy_gtsam4.3a1", "base_image": "ubuntu:jammy", "suffix": "gcc" },
+          { "tag": "jammy_gtsam4.3a1", "base_image": "ubuntu:jammy", "suffix": "llvm" },
+          { "tag": "jammy_cuda12.2_gtsam4.3a1", "base_image": "nvidia/cuda:12.2.2-devel-ubuntu22.04", "suffix": "gcc.cuda" },
+          { "tag": "jammy_cuda12.5_gtsam4.3a1", "base_image": "nvidia/cuda:12.5.1-devel-ubuntu22.04", "suffix": "gcc.cuda" },
+          { "tag": "jammy_cuda13.1_gtsam4.3a1", "base_image": "nvidia/cuda:13.1.0-devel-ubuntu22.04", "suffix": "gcc.cuda" },
+          { "tag": "noble_gtsam4.3a1", "base_image": "ubuntu:noble", "suffix": "gcc" },
+          { "tag": "noble_gtsam4.3a1", "base_image": "ubuntu:noble", "suffix": "llvm" },
+          { "tag": "noble_cuda12.5_gtsam4.3a1", "base_image": "nvidia/cuda:12.5.1-devel-ubuntu24.04", "suffix": "gcc.cuda" },
+          { "tag": "noble_cuda13.1_gtsam4.3a1", "base_image": "nvidia/cuda:13.1.0-devel-ubuntu24.04", "suffix": "gcc.cuda" },
+          { "tag": "noble_cuda13.3_gtsam4.3a1", "base_image": "nvidia/cuda:13.3.0-devel-ubuntu24.04", "suffix": "gcc.cuda" },
+          { "tag": "resolute_gtsam4.3a1", "base_image": "ubuntu:resolute", "suffix": "gcc" },
+          { "tag": "resolute_cuda13.3_gtsam4.3a1", "base_image": "nvidia/cuda:13.3.0-devel-ubuntu26.04", "suffix": "gcc.cuda" },
+        ]
+        BUILD_WITH_TBB: [ "ON", "OFF" ]
+
+    steps:
+      - uses: actions/checkout@v2
+        with:
+          submodules: true
+
+      - name: Docker build
+        uses: docker/build-push-action@v6
+        with:
+          tags: gtsam_points_registration:${{ matrix.DISTRO.tag }}
+          file: ${{github.workspace}}/docker/ubuntu/Dockerfile.${{ matrix.DISTRO.suffix }}
+          build-args: |
+            BASE_IMAGE=${{ matrix.DISTRO.base_image }}
+            BUILD_WITH_TBB=${{ matrix.BUILD_WITH_TBB }}
+          context: .
+          push: false
