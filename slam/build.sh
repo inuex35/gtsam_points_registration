@@ -11,6 +11,13 @@ export PATH="$P/bin:$PATH"
 mkdir -p build
 flags=(-std=c++17 -O3 -DNDEBUG -fopenmp -I"$D/include" -I"$B/include" -I"$D/thirdparty/nanoflann/include" -isystem "$P/include/eigen3" -isystem "$P/include/gtsam/3rdparty/cephes" -I"$B/registration")
 libs=(-L"$B" -Wl,-rpath,"$B" -lgtsam_points -lgtsam -ltbb -ltbbmalloc -lboost_serialization)
+if [[ ${1:-} == test-smart ]]; then
+  for dim in 2 3; do
+    c++ "${flags[@]}" -DSMART_DIM="$dim" test_smart_geometry.cpp "${libs[@]}" -o "build/test_smart_$dim"
+    "build/test_smart_$dim"
+  done
+  exit 0
+fi
 if [[ ${1:-} == map ]]; then
   c++ "${flags[@]}" scan_map.cpp "${libs[@]}" -o build/scan_map
   exit 0

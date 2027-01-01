@@ -7,7 +7,7 @@ Each consecutive frame pair is registered with GICP from identity. RegistrationO
 Run `slam CACHE FRAME_COUNT [LOOP_PAIRS|-] [PLANE_OBSERVATIONS]`. Both optional files use whitespace-separated rows. Give inputs distinct names from the outputs.
 
 - Loop pairs contain `target source` with zero-based nonadjacent frame IDs in increasing order. Each row adds a GICP edge initialized from odometry. Use `-` to omit loops when supplying planes. The caller is responsible for valid associations and sufficient initial overlap.
-- Plane rows contain `plane_id frame x y z information`. Coordinates are in the local scan frame. Supply one positive inverse variance per plane, repeated across its observations. SmartGeometryFactor uses mean squared thickness, so the scale is point count times information. Each group needs at least two views and four points to constrain a pose. The implementation is vendored from gtsam_points d5a114008.
+- Plane rows contain `plane_id frame x y z information`. Coordinates are in the local scan frame. Supply one positive inverse variance per plane, repeated across its observations. SmartGeometryFactor uses mean squared thickness, so the scale is point count times information. Each group needs at least two views and four points to constrain a pose. The local implementation is adapted from gtsam_points d5a114008.
 - `odom.txt` contains composed pairwise poses. `registration.txt` contains the joint registration result. `slam.txt` includes any supplied planes and equals registration when none are supplied.
 
 Run from this folder in the original workspace. Set P to the Pixi prefix, D to the gtsam_points_registration source and B to its matching RegistrationFactor-enabled build if relocated. The tested build uses GTSAM RegistrationFactor 56a04e01f. The final preparation arguments are input voxel width (0 keeps all points), covariance neighborhood size and normal/tangential variance ratio. Values below are example model settings.
@@ -27,6 +27,22 @@ PYTHONPATH="$ROOT/build/registration-check/vidlib" ~/.local/share/uv/python/cpyt
 ```
 
 Each run replaces outputs in the current directory. Poses are row-major 3x4 transforms from scan to initial LiDAR frame. Evaluation converts KITTI camera poses to LiDAR and fits a rigid transform without scaling for ATE. Ground truth is used only after tracking. The PLY keeps one point per 0.35 m voxel after a 40 m range cut. Top view places positive x right and positive y up.
+
+### SmartGeometryFactor
+
+Each factor represents one shared geometric feature. Add points in their local frame and identify the pose with its key. Repeated keys accumulate into a single moment matrix. Complete the observations before inserting the factor into the graph.
+
+```cpp
+auto plane = gtsam_points::SmartGeometryFactor3D::Plane();
+for (const auto& [key, localPoint] : observations) {
+  plane->add(localPoint, key);
+}
+graph.add(plane);
+```
+
+The cost is half the scale times the mean squared distance to the best-fitting feature. Use the number of points times the inverse variance as the scale to obtain a weighted sum. The 3D factories are `Plane()`, `Edge()` and `PointClusterFactor()`. The 2D factory is `SmartGeometryFactor2D::Line2D()`.
+
+Run `bash build.sh test-smart` to check both dimensions. Numerical derivative tests use right-composed exponential coordinates and disable positive semidefinite projection to compare the analytical Hessian directly. The default solver projects the Hessian before passing it to GTSAM.
 
 ## Iridescence replay
 
