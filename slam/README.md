@@ -1,13 +1,76 @@
-# slam
+# LiDAR SLAM with GTSAM
+
+The same scan-to-map frontend supports three experiments. Start with the
+bundled five-scan sample to check the build and inspect the output files.
+
+| Mode | What can move after a scan arrives? |
+| --- | --- |
+| Odometry | Only the incoming pose. Earlier map points stay fixed. |
+| [Registration only](#registrationfactor-only-slam) · `--joint` | All poses except frame zero. Point pairs connect scans to the frames that supplied their matches. |
+| [Local LiDAR BA](#scan-to-map-frontend-and-local-lidar-bundle-adjustment) · `--ba` | Poses inside the current window. Shared lines and planes constrain relative motion. |
+
+## Quick start
+
+Follow the [RegistrationFactor build instructions](../README.md#build-with-registrationfactor)
+first. The SLAM examples need the factor enabled. Run the commands below from
+the repository root in a Python environment. The build script expects a C++17
+compiler with OpenMP, Eigen, Boost, TBB and GTSAM. Set `P` to the dependency
+prefix if it differs from `.pixi/envs/default`. Set `B` to the absolute path
+of the CMake build directory if it differs from `build/cpu` or `build/gp-registration`.
+
+```bash
+cd slam
+python -m pip install -r requirements-map.txt
+bash build.sh map
+OMP_NUM_THREADS=6 ./run-map.sh --ba 6 2.0 0.05 --cauchy \
+  ../data/newer_01 build/example-ba --format newer \
+  --neighbors 20 --variance-ratio 0.001 --voxel 0.5
+cat build/example-ba/metrics.csv
+```
+
+The script runs GICP odometry and local BA separately. Compare `baseline`
+with `ba` for final trajectory accuracy. Compare `ba_online` with `ba` to
+see how later scans changed earlier estimates. The five scans form one
+partial window. The reference poses come from the bundled graph.
+
+For [optional Iridescence replay](#iridescence-replay), run
+`RESULTS="$PWD/build/example-ba" ./view.sh --ba` from this folder.
+
+## Short sequence results
+
+![KITTI 07 point cloud and the maximum position revision in each BA window](docs/kitti07.gif)
+
+*KITTI 07, frames 0–99. The bars show the largest translation change among
+previously emitted poses in each completed window. Ground truth is used only
+for scoring.* [Dataset and license](../README.md#license-and-data)
+
+Position ATE in centimetres, measured as RMS position error after rigid
+alignment without scale correction. Lower is better.
+
+| Sequence | Frames | GICP odometry | Registration only | Local BA |
+| --- | ---: | ---: | ---: | ---: |
+| KITTI 07, 0–99 | 100 | 6.06 | **5.91** | 5.97 |
+| KITTI 07, 1050–1100 | 51 | 4.09 | 3.92 | **3.77** |
+| nuScenes mini, scene-0553 | 50 | 0.28 | **0.25** | 0.29 |
+| TUM RGB-D, freiburg2_xyz | 50 | 1.15 | 1.22 | **0.88** |
+| Newer College, bundled feature clouds | 5 | **1.19** | 1.21 | 1.32 |
+
+Local BA improved on the registration-only graph in two of five runs.
+For the first 100 KITTI frames it used 203 MiB peak memory versus 297 MiB
+for the registration-only graph. Single-run times were 16.92 s and 18.03 s,
+respectively. These short clips test different conditions. In particular,
+the nuScenes excerpt is nearly stationary and the KITTI tail starts with
+an empty map.
+
+[Download the measurements](docs/short-runs.csv) · ATE is in metres in the
+CSV. All methods used the same archived inputs with Cauchy weighting, 20
+neighbors, a 0.001 variance ratio and six search threads. BA used six scans
+per window, 2 m cells and 0.05 m noise standard deviation. TUM used 0.25 m
+cells and 0.01 m noise. The original cache used separate dense and source
+sampling. Fresh caches use the same samples for both, so the quick start
+will give different numbers.
 
 ## Scan-to-map frontend and local LiDAR bundle adjustment
-
-Run `bash build.sh map` first. For a quick example with the bundled Newer College sample:
-
-```sh
-OMP_NUM_THREADS=6 ./run-map.sh --ba 6 2.0 0.05 --cauchy ../data/newer_01 build/example-ba --format newer --neighbors 20 --variance-ratio 0.001 --voxel 0.5
-RESULTS="$PWD/build/example-ba" ./view.sh --ba
-```
 
 The three BA arguments are the number of scans per window (at least two), spatial cell width in metres and assumed isotropic point noise standard deviation in metres. Use a fresh result directory. The launcher runs an independent GICP baseline for comparison. To run only the new pipeline on an existing cache:
 

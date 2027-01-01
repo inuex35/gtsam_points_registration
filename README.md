@@ -1,14 +1,38 @@
 # gtsam_points_registration
 
-CPU ICP and GICP for GTSAM pose graphs. This independent repository is based on
+CPU point cloud registration and LiDAR SLAM with GTSAM. Track a moving sensor
+with scan-to-map GICP, then refine several poses together using the planes
+and lines they observe.
+
+![A LiDAR scan turns a corner on KITTI 07. The local map grows and the bars track pose revisions after each bundle adjustment.](slam/docs/kitti07.gif)
+
+*KITTI odometry 07, frames 0–99. Yellow marks the current scan, blue and green
+show the accumulated map, and coral traces the sensor path. Each bar shows
+the largest change in a previously reported position within one window, in
+millimetres. Ground truth is used only for scoring.*
+
+[Run the five-scan example](slam/README.md#quick-start) ·
+[Compare the three estimators](slam/README.md#short-sequence-results) ·
+[Use the C++ registration API](#batch-registration)
+
+## How the two factors work together
+
+| Stage | Factor | What gets optimized |
+| --- | --- | --- |
+| Scan-to-map tracking | [RegistrationFactor](slam/scan_map.cpp) | The current pose, using point pairs from the scan and map |
+| Local bundle adjustment | [SmartGeometryFactor](slam/vendor/smart_geometry_factor.hpp) | A window of poses, using shared lines and planes without landmark variables |
+
+The frontend supplies initial poses. The backend fits geometry directly to
+the scans, then rebuilds the map with the revised poses for the next scan.
+The local BA graph contains only geometry factors. This prototype keeps
+all map points and does not perform global loop closure.
+
+The [SLAM guide](slam/README.md) also covers a registration-only graph,
+batch optimization with external observations, and Iridescence replay.
+
+This independent repository is based on
 [koide3/gtsam_points](https://github.com/koide3/gtsam_points) and the
 [standard optimizer changes](https://github.com/inuex35/gtsam_points/tree/e32e31a99abc1a341f72d7336bfc5587d4cd364b).
-
-`RegistrationOptimizer` updates point matches before each Levenberg–Marquardt
-iteration. With the proposed `gtsam::RegistrationFactor`, each iteration uses
-a new factor with fixed point pairs and information matrices. Every damping
-trial in that iteration sees the same measurements. The next iteration carries
-over the damping parameter and can change the matches.
 
 ## Build with RegistrationFactor
 
@@ -18,7 +42,7 @@ tested with prebuilt GTSAM 4.3.0. If the installed GTSAM lacks
 Only the proposed factor is compiled against the installed GTSAM.
 
 ```bash
-git clone https://github.com/inuex35/gtsam_points_registration.git
+git clone --branch feature/lidar-slam https://github.com/inuex35/gtsam_points_registration.git
 cd gtsam_points_registration
 git clone --single-branch --branch feature/registration-factor \
   https://github.com/inuex35/gtsam.git build/registration-source
@@ -42,6 +66,12 @@ same API uses the existing integrated factors and standard LM. The package
 and CMake target retain the name `gtsam_points`.
 
 ## Batch registration
+
+`RegistrationOptimizer` updates point matches before each Levenberg–Marquardt
+iteration. With the proposed `gtsam::RegistrationFactor`, each iteration uses
+a new factor with fixed point pairs and information matrices. Every damping
+trial in that iteration sees the same measurements. The next iteration carries
+over the damping parameter and can change the matches.
 
 ```cpp
 #include <gtsam_points/factors/integrated_gicp_factor.hpp>
@@ -78,6 +108,11 @@ their existing implementations. See [incremental examples](src/test/test_increme
 and the [upstream documentation and citation](https://github.com/koide3/gtsam_points#readme).
 
 ## License and data
+
+The animation uses [KITTI odometry](https://www.cvlibs.net/datasets/kitti/eval_odometry.php)
+sequence 07 by Andreas Geiger, Philip Lenz and Raquel Urtasun. The point
+cloud rendering, trajectory and update chart are derived from these scans.
+The animation is shared under [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/).
 
 See the original [MIT license](LICENSE) and the [test data notice](data/IMPORTANT_NOTES).
 The bundled KITTI and Newer College data are for noncommercial use only
