@@ -170,6 +170,33 @@ class RegistrationTest(unittest.TestCase):
             bad = subprocess.run([*cmd, "--joint"], capture_output=True, check=False)
             self.assertNotEqual(bad.returncode, 0)
 
+    def test_window_index_matches_single_tree(self):
+        # Tiny cells isolate all samples, so BA leaves the poses untouched.
+        # Compare several tree merges and a partial window to a single tree.
+        rng = np.random.default_rng(51)
+        target = rng.uniform(-3, 3, (320, 3))
+        exe = Path(__file__).parent.resolve() / "build/scan_map"
+        with TemporaryDirectory() as d:
+            path = Path(d)
+            counts = []
+            for i in range(27):
+                subset = target[rng.random(len(target)) < 0.8]
+                scan = subset - [0.02 * i, 0, 0] + rng.normal(0, 0.005, subset.shape)
+                write_scan(path, i, scan, 0)
+                counts.append(len(scan))
+            for window in ("4", "27"):
+                subprocess.run(
+                    [exe, d, "27", "gicp", path / window, "20", "0.001",
+                     "--cauchy", "--ba", window, "0.0001", "0.01"],
+                    check=True,
+                )
+                with (path / f"{window}.csv").open() as f:
+                    sizes = [int(r["map_points"]) for r in csv.DictReader(f)]
+                np.testing.assert_array_equal(sizes, np.cumsum(counts))
+                with (path / f"{window}_windows.csv").open() as f:
+                    self.assertTrue(all(r["optimized"] == "0" for r in csv.DictReader(f)))
+            np.testing.assert_allclose(read(path / "4.txt"), read(path / "27.txt"), rtol=0, atol=1e-10)
+
     def test_joint_registration(self):
         rng = np.random.default_rng(83)
         points = rng.uniform(-3, 3, (200, 3))

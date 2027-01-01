@@ -13,6 +13,7 @@
 #include <memory>
 #include <gtsam_points/features/covariance_estimation.hpp>
 #include <nanoflann.hpp>
+#include <omp.h>
 #include "covariance.hpp"
 #include "lidar_ba.hpp"
 #include <Eigen/Cholesky>
@@ -31,26 +32,56 @@ using Covs = std::vector<Matrix3>;
 struct Map {
   Points points;
   Covs covs;
-  size_t kdtree_get_point_count() const { return points.size(); }
-  double kdtree_get_pt(size_t i, size_t d) const { return points[i][d]; }
-  template <class Box>
-  bool kdtree_get_bbox(Box&) const {
-    return false;
-  }
-  using Index = nanoflann::KDTreeSingleIndexDynamicAdaptor<nanoflann::L2_Simple_Adaptor<double, Map>, Map, 3>;
-  using StaticIndex = nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<double, Map>, Map, 3>;
-  Index index{3, *this};
-  std::unique_ptr<StaticIndex> rebuilt;
-  void rebuildIndex() {
-    rebuilt = std::make_unique<StaticIndex>(3, *this);
-    rebuilt->buildIndex();
-  }
-  void insert(const Points& scan, const Covs& covariance, const Pose3& pose) {
-    size_t first = points.size();
+  // Each tree covers a disjoint contiguous range of world points. Keep
+  // references to the vector itself so appending can reallocate its storage.
+  struct Block {
+    const Points& points;
+    const size_t begin, count;
+    using Tree = nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<double, Block>, Block, 3>;
+    Tree tree;
+    Block(const Points& points, size_t begin) : points(points), begin(begin), count(points.size() - begin), tree(3, *this) {
+      tree.buildIndex();
+    }
+    size_t kdtree_get_point_count() const { return count; }
+    double kdtree_get_pt(size_t i, size_t d) const { return points[begin + i][d]; }
+    template <class Box>
+    bool kdtree_get_bbox(Box&) const { return false; }
+  };
+  struct Result : nanoflann::KNNResultSet<double> {
+    using KNNResultSet::KNNResultSet;
+    size_t offset = 0;
+    bool addPoint(double d, size_t i) { return KNNResultSet::addPoint(d, offset + i); }
+  };
+  std::vector<std::unique_ptr<Block>> blocks;
+  std::unique_ptr<Block> active;
+
+  void rebuildIndex() { active = std::make_unique<Block>(points, 0); }
+
+  void append(const Points& scan, const Covs& covariance, const Pose3& pose) {
     const Matrix3 R = pose.rotation().matrix();
     for (const auto& p : scan) points.push_back(pose.transformFrom(p));
     for (const auto& C : covariance) covs.emplace_back(R * C * R.transpose());
-    index.addPoints(first, points.size() - 1);
+  }
+
+  // Binary counter: each set bit represents one tree covering 2^k
+  // sealed batches. Merge the trailing ones when adding the next batch.
+  size_t batches = 0;
+  void indexSuffix(size_t begin, bool seal) {
+    active.reset();
+    if (!seal) {
+      active = std::make_unique<Block>(points, begin);
+      return;
+    }
+    for (size_t bits = batches++; bits & 1; bits >>= 1) {
+      begin = blocks.back()->begin;
+      blocks.pop_back();
+    }
+    blocks.push_back(std::make_unique<Block>(points, begin));
+  }
+  void insert(const Points& scan, const Covs& covariance, const Pose3& pose) {
+    const size_t first = points.size();
+    append(scan, covariance, pose);
+    indexSuffix(first, true);
   }
   struct Neighbor {
     Point3 center;
@@ -64,11 +95,17 @@ struct Map {
     if (cache.id < points.size() && (p - points[cache.id]).norm() + (p - cache.center).norm() < cache.second) return cache.id;
     size_t ids[2];
     double d2[2];
-    nanoflann::KNNResultSet<double> result(std::min<size_t>(2, points.size()));
+    Result result(std::min<size_t>(2, points.size()));
     result.init(ids, d2);
     const nanoflann::SearchParams params;
-    const bool found = rebuilt ? rebuilt->findNeighbors(result, p.data(), params) : index.findNeighbors(result, p.data(), params);
-    if (!found) return points.size();
+    // Share the two best distances across trees for exact global pruning.
+    auto search = [&](const Block& block) {
+      result.offset = block.begin;
+      block.tree.findNeighbors(result, p.data(), params);
+    };
+    if (active) search(*active);
+    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) search(**it);
+    if (!result.full()) return points.size();
     cache.center = p;
     cache.second = points.size() > 1 ? std::sqrt(d2[1]) : std::numeric_limits<double>::infinity();
     cache.id = ids[0];
@@ -105,11 +142,18 @@ struct Scan {
     std::vector<Vector4> pts;
     for (const auto& p : dense) pts.push_back(p.homogeneous());
     auto covs = gtsam_points::estimate_covariances(pts.data(), pts.size(), *model);
+    denseCov.reserve(n);
+    for (const auto& cov : covs) denseCov.emplace_back(cov.topLeftCorner<3, 3>());
+    // Current caches store the same samples twice. Only older caches
+    // need a coordinate lookup for the sparse subset.
+    if (dense == source) {
+      sourceCov = denseCov;
+      return;
+    }
     std::map<std::array<double, 3>, size_t> indices;
     for (size_t i = 0; i < n; i++) {
       const auto& p = dense[i];
       indices[{p.x(), p.y(), p.z()}] = i;
-      denseCov.emplace_back(covs[i].topLeftCorner<3, 3>());
     }
     for (const auto& p : source) sourceCov.push_back(denseCov.at(indices.at({p.x(), p.y(), p.z()})));
   }
@@ -207,14 +251,15 @@ Pose3 alignScan(const Scan& scan, const Map& map, Pose3 pose, Diagnostics& stats
   return pose;
 }
 
+struct Cloud {
+  Points points;
+  Covs covs;
+};
+
 // Store one local cloud per frame. The order of points in the world index
 // matches the concatenated local arrays, even when optimized poses move.
 class ScanHistory {
 protected:
-  struct Cloud {
-    Points points;
-    Covs covs;
-  };
   std::vector<Cloud> clouds;
   std::vector<size_t> offsets{0};
   void append(Scan& scan) {
@@ -239,26 +284,36 @@ protected:
   }
 };
 
-class GeometrySLAM : private ScanHistory {
+class GeometrySLAM {
   std::vector<Pose3> trajectory;
-  size_t first = 0;
+  std::vector<Cloud> window;
+  size_t fixedPoints = 0;
 
 public:
   const Pose3& pose(Key key) const { return trajectory.at(key); }
 
   void update(Scan& scan, Map& map, const Pose3& initial, const BAConfig& config, bool last, std::ostream& log) {
-    append(scan);
     trajectory.push_back(initial);
-    const size_t count = trajectory.size() - first;
-    if (count >= 2 && (count == config.window || last)) {
+    window.push_back({std::move(scan.dense), std::move(scan.denseCov)});
+    const size_t first = trajectory.size() - window.size();
+    const bool close = window.size() == config.window || last;
+    if (close) {
       std::vector<const Points*> scans;
-      for (size_t k = first; k < clouds.size(); ++k) scans.push_back(&clouds[k].points);
+      for (const auto& cloud : window) scans.push_back(&cloud.points);
       std::vector<Pose3> poses(trajectory.begin() + first, trajectory.end());
       adjustGeometry(config, first, scans, poses, log);
       std::copy(poses.begin(), poses.end(), trajectory.begin() + first);
-      first = trajectory.size() - 1;
+      // The previous window already indexed the shared, fixed anchor.
+      map.points.resize(fixedPoints);
+      if (!map.covs.empty()) map.covs.resize(fixedPoints);
+      for (size_t i = first ? 1 : 0; i < window.size(); ++i)
+        map.append(window[i].points, window[i].covs, poses[i]);
+      window.erase(window.begin(), window.end() - 1);
+    } else {
+      map.append(window.back().points, window.back().covs, initial);
     }
-    rebuild(map, [&](Key k) { return pose(k); });
+    if (!last) map.indexSuffix(fixedPoints, close);
+    if (close) fixedPoints = map.points.size();
   }
 };
 
@@ -332,7 +387,10 @@ int main(int argc, char** argv) try {
   }
   if (joint && ba.window) throw std::invalid_argument("--ba and --joint are mutually exclusive");
   gtsam_points::CovarianceEstimationParams model;
-  if (gicp) model = covarianceModel(argv[5], argv[6]);
+  if (gicp) {
+    model = covarianceModel(argv[5], argv[6]);
+    model.num_threads = omp_get_max_threads();
+  }
   const int n = std::stoi(argv[2]);
   Map map;
   if (n < 2) throw std::runtime_error("invalid count");

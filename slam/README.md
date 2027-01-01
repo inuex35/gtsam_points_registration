@@ -55,7 +55,7 @@ alignment without scale correction. Lower is better.
 | TUM RGB-D, freiburg2_xyz | 50 | 1.15 | 1.22 | **0.88** |
 | Newer College, bundled feature clouds | 5 | **1.19** | 1.21 | 1.32 |
 
-Local BA improved on the registration-only graph in two of five runs.
+These measurements predate incremental indexing. Local BA improved on the registration-only graph in two of five runs.
 For the first 100 KITTI frames it used 203 MiB peak memory versus 297 MiB
 for the registration-only graph. Single-run times were 16.92 s and 18.03 s,
 respectively. These short clips test different conditions. In particular,
@@ -83,7 +83,7 @@ OMP_NUM_THREADS=6 build/scan_map build/map07 100 gicp build/short-ba/ba 20 0.001
 2. Collect the window's dense points in the first scan frame. Points sharing a cubic cell are provisionally associated. Each cell is modeled by one Gaussian with known isotropic noise and zero to three free principal variances above the noise floor. Select the dimension d by minimum BIC, using 3d - d(d-1)/2 covariance parameters. The common mean cancels. This assumes one feature per cell and independent noise. Cell boundaries can split a surface, and unrelated returns can share a cell.
 3. Retain multi-view lines and planes with more than d+1 observations. Add one SmartGeometryFactor per group using local coordinates and scale N / sigma². Associations stay fixed during this solve. Cauchy weighting applies only to the frontend.
 4. Test local observability by eliminating each feature's offset and orientation from its point residual Jacobian and checking the rank of the pose information matrix with the first pose held fixed. A deficient window retains the frontend poses. Full numerical rank does not guarantee good conditioning or correct associations.
-5. Optimize the smart factors with LM, then express the solution relative to its first pose to preserve the original window anchor. Windows share one boundary frame. The final partial window runs if it contains at least two scans. Rebuild the map from the revised trajectory for subsequent matching. The map is unbounded and the index is rebuilt every frame. This prototype performs local BA without global loop correction.
+5. Optimize the smart factors with LM, then express the solution relative to its first pose to preserve the original window anchor. Windows share one boundary frame. The final partial window runs if it contains at least two scans. Update world points and covariances only for the revised window. The shared anchor already belongs to the previous window. The map retains every point. This prototype performs local BA without global loop correction.
 
 The launcher writes `baseline.txt`, `ba_online.txt` (each pose when first emitted), `ba.txt` (revised trajectory), and `ba_windows.csv` (factor counts, rank, optimization status and costs). In `ba.csv`, convergence refers to scan alignment, and frame time includes the map update and any BA solve. Run `python -m unittest test_map test_batch` to check the pipelines.
 
@@ -168,7 +168,7 @@ The gray-blue map accumulates every fifth scan. Yellow shows the current scan. T
 
 ## Scan-to-map odometry
 
-The C++ estimator reads point clouds only. It initializes each scan at the previous pose. Each Gauss–Newton iteration matches every source point to its Euclidean nearest neighbor in the full accumulated map using a dynamic KD-tree. ICP uses identity information. GICP uses the inverse sum of rotated source and map covariance. All input samples enter the map. Memory grows with the total number of points. Outliers can bias the result and repeated matches may oscillate. A step norm below 1e-4 ends the solve. At the 100-step limit the latest iterate is retained and the CSV records whether the step test passed.
+The C++ estimator reads point clouds only. It initializes each scan at the previous pose. Each Gauss–Newton iteration matches every source point to its Euclidean nearest neighbor in the full accumulated map using an exact KD-tree search. ICP uses identity information. GICP uses the inverse sum of rotated source and map covariance. All input samples enter the map. Memory grows with the total number of points. Outliers can bias the result and repeated matches may oscillate. A step norm below 1e-4 ends the solve. At the 100-step limit the latest iterate is retained and the CSV records whether the step test passed.
 
 Use a Python environment with requirements-map.txt. Specify the GICP model explicitly with `--neighbors` and `--variance-ratio`. Optional `--voxel` samples each input once for both matching and mapping. The default is zero, which uses all points. Long raw sequences can exceed available RAM. KISS-ICP runs separately as an external benchmark with its own internal filtering. Its trajectory never enters either RegistrationFactor method. KITTI uses the recorded XYZ coordinates without elevation correction. TUM uses all positive depth pixels with a 525 px focal length. The TUM limit counts input frames before excluding timestamps beyond motion capture coverage.
 
@@ -206,7 +206,9 @@ All matches remain in the solve and all input samples still enter the map. The r
 
 For Euclidean search, a cache exists only while registering one scan against the immutable map. A full query returns two neighbors. If the query has moved by distance h and the original second distance was b, every competitor is now at least b - h away. Reuse the first index only when its current distance is strictly smaller than that bound. Otherwise query again. This leaves correspondences free to change on every iteration. GICP always recomputes the rotated covariance and information.
 
-Set `OMP_NUM_THREADS` to control scan-to-map search threads. Each thread writes to the original source index. Scale estimation and the linear solve use the original point order. For a prepared KITTI 07 cache:
+Odometry and local BA keep disjoint KD-trees for finalized scans or windows. Equal numbers of batches merge like carries in a binary counter. Local BA also builds a separate tree for the current window and releases local scans after optimization except for the shared anchor. All trees share the same two nearest candidates during search. Tree merges can still cause occasional slow frames. Joint registration rebuilds a single tree because every pose except the first can change.
+
+Set `OMP_NUM_THREADS` to control covariance estimation and scan-to-map search threads. Each thread writes to the original source index. Scale estimation and the linear solve use the original point order. For a prepared KITTI 07 cache:
 
 ```sh
 mkdir -p build/experiment
