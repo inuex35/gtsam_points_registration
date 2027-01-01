@@ -69,12 +69,20 @@ Points scan(const fs::path& root, int i, bool mapMode) {
 }
 
 int main(int argc,char** argv) try {
-  if (argc<3 || argc>4) throw std::runtime_error("usage: viewer CACHE RESULTS [--test]");
-  const bool test = argc==4 && std::string(argv[3])=="--test";
+  if (argc<3) throw std::runtime_error("usage: viewer CACHE RESULTS [--joint] [--test]");
+  bool test=false, joint=false;
+  for (int i=3;i<argc;++i) {
+    const std::string option(argv[i]);
+    if (option=="--test") test=true;
+    else if (option=="--joint") joint=true;
+    else throw std::invalid_argument("unknown option: "+option);
+  }
   const fs::path root=argv[1], dir=argv[2];
-  const bool mapMode=fs::exists(dir/"icp.txt");
-  const std::string title=mapMode ? "Scan to map | "+dir.filename().string() : "LiDAR SLAM | KITTI 07";
-  std::array<Track,3> tracks=mapMode ?
+  const bool mapMode=joint || fs::exists(dir/"icp.txt");
+  const std::string title=joint ? "RegistrationFactor SLAM | "+dir.filename().string() : mapMode ? "Scan to map | "+dir.filename().string() : "LiDAR SLAM | KITTI 07";
+  std::array<Track,3> tracks=joint ?
+    std::array<Track,3>{readTrack(dir/"baseline.txt"),readTrack(dir/"joint_online.txt"),readTrack(dir/"joint.txt")} :
+    mapMode ?
     std::array<Track,3>{readTrack(dir/"kiss.txt"),readTrack(dir/"icp.txt"),readTrack(dir/"gicp.txt")} :
     std::array<Track,3>{readTrack(dir/"odom.txt"),readTrack(dir/"registration.txt"),readTrack(dir/"slam.txt")};
   const int last = int(tracks[2].size())-1;
@@ -126,6 +134,9 @@ int main(int argc,char** argv) try {
   const char* names[]={"Odometry","Registration","Registration + planes"};
   if (mapMode) {
     names[0]="KISS-ICP"; names[1]="Point-to-Point"; names[2]="GICP";
+    if (joint) {
+      names[0]="GICP odometry"; names[1]="Online poses"; names[2]="Joint solution";
+    }
     showPlanes=showLoops=false;
   }
   const V colors[]={{1,.46f,.15f},{.42f,.65f,1},{.1f,1,.77f}};

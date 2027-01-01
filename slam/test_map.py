@@ -115,6 +115,46 @@ class RegistrationTest(unittest.TestCase):
             )
             self.assertNotEqual(invalid.returncode, 0)
 
+    def test_joint_registration(self):
+        rng = np.random.default_rng(83)
+        points = rng.uniform(-3, 3, (200, 3))
+        exe = Path(__file__).parent.resolve() / "build/scan_map"
+        with TemporaryDirectory() as d:
+            path = Path(d)
+            for i in range(6):
+                scan = points - [0.03 * i, 0, 0] + rng.normal(0, 0.01, points.shape)
+                write_scan(path, i, scan, 0)
+            for model in ["icp", "gicp"]:
+                with self.subTest(model=model):
+                    cmd = [exe, d, "6", model, path / model]
+                    if model == "gicp":
+                        cmd.extend(["20", ".001", "--cauchy"])
+                    subprocess.run([*cmd, "--joint"], check=True)
+                    final = read(path / (model + ".txt"))
+                    online = read(path / (model + "_online.txt"))
+                    np.testing.assert_array_equal(final[0], np.eye(4))
+                    np.testing.assert_array_equal(final[-1], online[-1])
+                    self.assertGreater(np.linalg.norm(final[1:-1] - online[1:-1]), 1e-6)
+                    np.testing.assert_allclose(
+                        final[:, :3, 3], np.arange(6)[:, None] * [0.03, 0, 0], atol=0.01
+                    )
+                    with (path / (model + "_edges.csv")).open() as f:
+                        edges = list(csv.DictReader(f))
+                    groups = set()
+                    totals = np.zeros(6)
+                    for row in edges:
+                        a, b = int(row["target"]), int(row["source"])
+                        self.assertTrue(0 <= a < b < 6)
+                        self.assertNotIn((a, b), groups)
+                        groups.add((a, b))
+                        totals[b] += int(row["matches"])
+                    self.assertIn((0, 5), groups)
+                    self.assertIn((1, 5), groups)
+                    np.testing.assert_array_equal(totals[1:], np.full(5, len(points)))
+                    with (path / (model + ".csv")).open() as f:
+                        sizes = [int(r["map_points"]) for r in csv.DictReader(f)]
+                    self.assertEqual(sizes, [i * len(points) for i in range(1, 7)])
+
     def test_motion(self):
         rng = np.random.default_rng(754)
         # Non-coplanar landmarks and a small, changing yaw per frame.

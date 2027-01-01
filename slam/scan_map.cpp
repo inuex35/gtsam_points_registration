@@ -9,6 +9,8 @@
 #include <gtsam/slam/RegistrationFactor.h>
 #include <gtsam/linear/HessianFactor.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <memory>
 #include <gtsam_points/features/covariance_estimation.hpp>
 #include <nanoflann.hpp>
 #include "covariance.hpp"
@@ -35,7 +37,13 @@ struct Map {
     return false;
   }
   using Index = nanoflann::KDTreeSingleIndexDynamicAdaptor<nanoflann::L2_Simple_Adaptor<double, Map>, Map, 3>;
+  using StaticIndex = nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<double, Map>, Map, 3>;
   Index index{3, *this};
+  std::unique_ptr<StaticIndex> rebuilt;
+  void rebuildIndex() {
+    rebuilt = std::make_unique<StaticIndex>(3, *this);
+    rebuilt->buildIndex();
+  }
   void insert(const Points& scan, const Covs& covariance, const Pose3& pose) {
     size_t first = points.size();
     const Matrix3 R = pose.rotation().matrix();
@@ -57,7 +65,9 @@ struct Map {
     double d2[2];
     nanoflann::KNNResultSet<double> result(std::min<size_t>(2, points.size()));
     result.init(ids, d2);
-    if (!index.findNeighbors(result, p.data(), nanoflann::SearchParams())) return points.size();
+    const nanoflann::SearchParams params;
+    const bool found = rebuilt ? rebuilt->findNeighbors(result, p.data(), params) : index.findNeighbors(result, p.data(), params);
+    if (!found) return points.size();
     cache.center = p;
     cache.second = points.size() > 1 ? std::sqrt(d2[1]) : std::numeric_limits<double>::infinity();
     cache.id = ids[0];
@@ -133,42 +143,48 @@ void cauchyWeights(RegistrationFactor::Correspondences& matches, const std::vect
   for (size_t i = 0; i < matches.size(); ++i) matches[i].information *= scale2 / (scale2 + distances[i]);
 }
 
-Pose3 alignScan(const Scan& scan, const Map& map, Pose3 pose, Diagnostics& stats, bool cauchy) {
-  std::vector<Map::Neighbor> neighbors(scan.source.size());
+RegistrationFactor::Correspondences
+matchScan(const Scan& scan, const Map& map, const Pose3& pose, std::vector<Map::Neighbor>& neighbors, bool cauchy) {
   std::vector<double> distances;
   if (cauchy) distances.resize(scan.source.size());
+  const Matrix3 R = pose.rotation().matrix();
+  // Parallel searches only read the map. Keep input order for the serial
+  // scale estimate and normal equations, independent of thread count.
+  RegistrationFactor::Correspondences matches(scan.source.size());
+  bool failed = false;
+#pragma omp parallel for schedule(static) reduction(|| : failed)
+  for (size_t i = 0; i < scan.source.size(); i++) {
+    const Point3& p = scan.source[i];
+    const Point3 world = pose.transformFrom(p);
+    const size_t j = map.nearest(world, neighbors[i]);
+    if (j == map.points.size()) {
+      failed = true;
+      continue;
+    }
+    Matrix3 W = Matrix3::Identity();
+    if (!scan.sourceCov.empty()) {
+      Matrix3 cov = map.covs[j] + R * scan.sourceCov[i] * R.transpose();
+      W = cov.inverse();
+      W = ((W + W.transpose()) * 0.5).eval();
+    }
+    if (cauchy) {
+      const Vector3 residual = world - map.points[j];
+      const double d2 = residual.dot(W * residual);
+      if (!(d2 >= 0) || !std::isfinite(d2)) failed = true;
+      distances[i] = d2;
+    }
+    matches[i] = {map.points[j], p, W};
+  }
+  if (failed) throw std::runtime_error("no finite match");
+  if (cauchy) cauchyWeights(matches, distances);
+  return matches;
+}
+
+Pose3 alignScan(const Scan& scan, const Map& map, Pose3 pose, Diagnostics& stats, bool cauchy) {
+  std::vector<Map::Neighbor> neighbors(scan.source.size());
   constexpr double tolerance = 1e-4;
   for (int iteration = 0; iteration < 100; iteration++) {
-    const Matrix3 R = pose.rotation().matrix();
-    // Parallel searches only read the map. Keep input order for the serial
-    // scale estimate and normal equations, independent of thread count.
-    RegistrationFactor::Correspondences matches(scan.source.size());
-    bool failed = false;
-#pragma omp parallel for schedule(static) reduction(|| : failed)
-    for (size_t i = 0; i < scan.source.size(); i++) {
-      const Point3& p = scan.source[i];
-      const Point3 world = pose.transformFrom(p);
-      const size_t j = map.nearest(world, neighbors[i]);
-      if (j == map.points.size()) {
-        failed = true;
-        continue;
-      }
-      Matrix3 W = Matrix3::Identity();
-      if (!scan.sourceCov.empty()) {
-        Matrix3 cov = map.covs[j] + R * scan.sourceCov[i] * R.transpose();
-        W = cov.inverse();
-        W = ((W + W.transpose()) * 0.5).eval();
-      }
-      if (cauchy) {
-        const Vector3 residual = world - map.points[j];
-        const double d2 = residual.dot(W * residual);
-        if (!(d2 >= 0) || !std::isfinite(d2)) failed = true;
-        distances[i] = d2;
-      }
-      matches[i] = {map.points[j], p, W};
-    }
-    if (failed) throw std::runtime_error("no finite match");
-    if (cauchy) cauchyWeights(matches, distances);
+    auto matches = matchScan(scan, map, pose, neighbors, cauchy);
     stats.hits = matches.size();
     RegistrationFactor factor(Pose3(), 0, std::move(matches));
     Values state;
@@ -190,12 +206,85 @@ Pose3 alignScan(const Scan& scan, const Map& map, Pose3 pose, Diagnostics& stats
   return pose;
 }
 
+// Store one local cloud per frame. The order of points in the world index
+// matches the concatenated local arrays, even when optimized poses move.
+class RegistrationSLAM {
+  struct Cloud {
+    Points points;
+    Covs covs;
+  };
+  std::vector<Cloud> clouds;
+  std::vector<size_t> offsets{0};
+  NonlinearFactorGraph graph;
+  Values values;  // Key zero is a constant target and never enters Values.
+
+public:
+  Pose3 pose(Key k) const { return k == 0 ? Pose3() : values.at<Pose3>(k); }
+
+  void update(Scan& scan, Map& map, const Pose3& initial, bool cauchy, std::ostream& edges) {
+    const Key source = clouds.size();
+    if (source) {
+      // Re-match at the final scan pose. Use one robust scale for the scan,
+      // then express each measurement and its information in the target frame.
+      std::vector<Map::Neighbor> neighbors(scan.source.size());
+      auto matches = matchScan(scan, map, initial, neighbors, cauchy);
+      std::map<Key, RegistrationFactor::Correspondences> groups;
+      std::vector<Matrix3> rotations;
+      for (Key k = 0; k < source; ++k) rotations.push_back(pose(k).rotation().matrix());
+      for (size_t i = 0; i < matches.size(); ++i) {
+        const size_t j = neighbors[i].id;
+        const Key target = std::upper_bound(offsets.begin(), offsets.end(), j) - offsets.begin() - 1;
+        const auto& R = rotations[target];
+        const Matrix3 W = R.transpose() * matches[i].information * R;
+        groups[target].push_back({clouds[target].points[j - offsets[target]], matches[i].source, 0.5 * (W + W.transpose())});
+      }
+      for (auto& [target, pairs] : groups) {
+        edges << target << ',' << source << ',' << pairs.size() << '\n';
+        if (target == 0)
+          graph.emplace_shared<RegistrationFactor>(Pose3(), source, std::move(pairs));
+        else
+          graph.emplace_shared<RegistrationFactor>(target, source, std::move(pairs));
+      }
+      values.insert(source, initial);
+      values = LevenbergMarquardtOptimizer(graph, values).optimize();
+    }
+    offsets.push_back(offsets.back() + scan.dense.size());
+    clouds.push_back({std::move(scan.dense), std::move(scan.denseCov)});
+    map.points.resize(offsets.back());
+    if (!clouds.front().covs.empty()) map.covs.resize(offsets.back());
+    for (Key k = 0; k < clouds.size(); ++k) {
+      const auto T = pose(k);
+      const Matrix3 R = T.rotation().matrix();
+      const auto& cloud = clouds[k];
+      for (size_t j = 0; j < cloud.points.size(); ++j) {
+        map.points[offsets[k] + j] = T.transformFrom(cloud.points[j]);
+        if (!cloud.covs.empty()) map.covs[offsets[k] + j] = R * cloud.covs[j] * R.transpose();
+      }
+    }
+    map.rebuildIndex();
+  }
+};
+
+void savePose(std::ostream& out, const Pose3& pose) {
+  const auto T = pose.matrix();
+  for (int j = 0; j < 12; j++) out << std::setprecision(16) << T(j / 4, j % 4) << (j == 11 ? '\n' : ' ');
+}
+
 int main(int argc, char** argv) try {
   const bool gicp = argc > 3 && std::string(argv[3]) == "gicp";
   const int required = gicp ? 7 : 5;
-  const bool cauchy = argc == required + 1 && std::string(argv[required]) == "--cauchy";
-  if ((argc != required && !cauchy) || (!gicp && std::string(argv[3]) != "icp"))
-    throw std::runtime_error("usage: scan_map CACHE COUNT {icp OUTPUT | gicp OUTPUT K VARIANCE_RATIO} [--cauchy]");
+  if (argc < required || (!gicp && std::string(argv[3]) != "icp"))
+    throw std::runtime_error("usage: scan_map CACHE COUNT {icp OUTPUT | gicp OUTPUT K VARIANCE_RATIO} [--cauchy] [--joint]");
+  bool cauchy = false, joint = false;
+  for (int i = required; i < argc; ++i) {
+    const std::string option(argv[i]);
+    if (option == "--cauchy")
+      cauchy = true;
+    else if (option == "--joint")
+      joint = true;
+    else
+      throw std::invalid_argument("unknown option: " + option);
+  }
   gtsam_points::CovarianceEstimationParams model;
   if (gicp) model = covarianceModel(argv[5], argv[6]);
   const int n = std::stoi(argv[2]);
@@ -206,19 +295,34 @@ int main(int argc, char** argv) try {
   log.exceptions(std::ios::failbit | std::ios::badbit);
   log << "frame,steps,hits,source,map_points,ms,converged,final_step\n";
   Pose3 pose;
+  RegistrationSLAM slam;
+  std::ofstream edges, online;
+  if (joint) {
+    edges.exceptions(std::ios::failbit | std::ios::badbit);
+    online.exceptions(std::ios::failbit | std::ios::badbit);
+    edges.open(std::string(argv[4]) + "_edges.csv");
+    online.open(std::string(argv[4]) + "_online.txt");
+    edges << "target,source,matches\n";
+  }
   for (int i = 0; i < n; i++) {
     auto start = Clock::now();
     Scan scan(argv[1], i, gicp ? &model : nullptr);
     Diagnostics stats;
     if (i) pose = normalized(alignScan(scan, map, pose, stats, cauchy));
-    map.insert(scan.dense, scan.denseCov, pose);
+    if (joint) {
+      slam.update(scan, map, pose, cauchy, edges);
+      pose = slam.pose(i);
+      savePose(online, pose);
+    } else
+      map.insert(scan.dense, scan.denseCov, pose);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     log << i << ',' << stats.steps << ',' << stats.hits << ',' << scan.source.size() << ',' << map.points.size() << ',' << ms << ','
         << (i == 0 || stats.converged) << ',' << stats.step << '\n';
-    auto T = pose.matrix();
-    for (int j = 0; j < 12; j++) out << std::setprecision(16) << T(j / 4, j % 4) << (j == 11 ? '\n' : ' ');
+    if (!joint) savePose(out, pose);
     if (i % 100 == 0) std::cerr << i << " steps=" << stats.steps << " hits=" << stats.hits << " ms=" << ms << '\n';
   }
+  if (joint)
+    for (int i = 0; i < n; ++i) savePose(out, slam.pose(i));
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;

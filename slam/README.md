@@ -1,5 +1,32 @@
 # slam
 
+## RegistrationFactor-only SLAM
+
+Use `--joint` for a prototype that updates previous poses from scan-to-map matches. It uses only RegistrationFactor and anchors frame zero through its fixed-target constructor. It requires no plane observations, pair list or landmark variables.
+
+1. Align the incoming scan against the current map using the same iterative matcher as odometry. The last optimized pose initializes the search.
+2. Rematch at the resulting pose. Group each match by the frame that owns the target point. Keep both points in their local frames and rotate the information matrix into the target frame. Cauchy weighting, if enabled, uses one scale per scan before grouping.
+3. Append one factor per target frame. The temporary alignment factors are discarded. Jointly optimize all poses except frame zero with Levenberg–Marquardt. Associations and weights of graph factors stay fixed after insertion.
+4. Rebuild the world points, covariances and KD-tree from the original local scans and the updated poses before matching the next scan.
+
+Build with `bash build.sh map`. For an existing cache, run the following from this folder. The prefix selects output files and the count limits the run.
+
+```sh
+mkdir -p build/example
+OMP_NUM_THREADS=6 build/scan_map build/map07 100 gicp build/example/joint 20 0.001 --cauchy --joint
+```
+
+For a fresh comparison using the bundled sample, use an environment with requirements-map.txt and a new output directory.
+
+```sh
+OMP_NUM_THREADS=6 ./run-map.sh --joint --cauchy ../data/newer_01 build/example-newer --format newer --neighbors 20 --variance-ratio .001 --voxel .5
+RESULTS="$PWD/build/example-newer" ./view.sh --joint
+```
+
+The launcher computes baseline.txt in an independent odometry run. joint_online.txt records each pose when first published. joint.txt contains the final revised trajectory. joint_edges.csv gives the target key, source key and match count per factor. The iteration count and convergence flag in joint.csv describe incoming scan alignment. Timing includes graph optimization and map rebuilding. The viewer replays trajectories using the stored scans.
+
+This prototype retains every match and rebuilds the whole index. Even a single match can connect two frames. Nonadjacent edges do not establish a verified loop closure. The graph can become dense, so start with short sequences. Use `python test_map.py` to check both odometry and joint registration.
+
 ## Batch registration
 
 Each consecutive frame pair is registered with GICP from identity. RegistrationOptimizer rebuilds RegistrationFactor correspondences before each LM step, both for pairwise odometry and for the joint solve. Frame zero is fixed with NonlinearEquality. There is no distance gate, overlap filter, automatic loop proposal, fitted plane selection, BetweenFactor baseline or hand-tuned robust loss. With no extra observations the graph is a chain. It cannot independently correct accumulated drift.

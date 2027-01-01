@@ -39,7 +39,7 @@ def score(folder, names):
         rms = np.sqrt(np.mean(np.sum(err[:, :3, 3] ** 2, axis=1)))
         capped = None
         trace = folder / (name + ".csv")
-        if name in ("icp", "gicp") and trace.exists():
+        if name in ("icp", "gicp", "baseline", "joint") and trace.exists():
             with trace.open() as f:
                 iterations = list(csv.DictReader(f))
             if [int(x["frame"]) for x in iterations] != list(range(len(gt))):
