@@ -1,54 +1,44 @@
 #include "planes.hpp"
 #include "vendor/smart_geometry_factor.hpp"
 #include <map>
-#include <array>
-#include <algorithm>
-
+#include <sstream>
+#include <set>
 using namespace gtsam;
-using Smart = gtsam_points::SmartGeometryFactor<Pose3>;
 
-void addPlanes(NonlinearFactorGraph& graph, const Values& poses,
-               const std::deque<Scan>& scans, std::ostream& log) {
-  struct Cell {
-    std::vector<std::pair<Key,Point3>> points;
-    Vector3 sum = Vector3::Zero();
-    Matrix3 second = Matrix3::Zero();
-    int views = 0;
+void addPlanes(NonlinearFactorGraph& graph, size_t frames, std::istream& input, std::ostream& log) {
+  using Smart = gtsam_points::SmartGeometryFactor<Pose3>;
+  struct Plane {
+    double information;
+    std::vector<std::pair<Key, Point3>> points;
+    std::set<Key> views;
   };
-  std::map<std::array<int,3>,Cell> cells;
-  const Pose3 anchor = poses.at<Pose3>(scans.front().key);
-  for (const auto& scan : scans) {
-    const Pose3 rel = anchor.between(poses.at<Pose3>(scan.key));
-    for (size_t i=0; i<scan.cloud->size(); ++i) {
-      Point3 local = scan.cloud->points[i].head<3>();
-      if (local.squaredNorm()>30*30) continue;
-      Point3 p = rel.transformFrom(local);
-      auto bin = (p.array()/3.0).floor().cast<int>().eval();
-      auto& c = cells[{bin.x(),bin.y(),bin.z()}];
-      if (c.points.empty() || c.points.back().first != scan.key) ++c.views;
-      c.points.emplace_back(scan.key,local);
-      c.sum += p;
-      c.second.noalias() += p*p.transpose();
+  std::map<int, Plane> planes;
+  std::string line;
+  while (std::getline(input, line)) {
+    std::istringstream row(line);
+    int id;
+    Key key;
+    Point3 p;
+    double information;
+    std::string extra;
+    if (
+      !(row >> id >> key >> p.x() >> p.y() >> p.z() >> information) || row >> extra || id < 0 || key >= frames || !p.allFinite() ||
+      !std::isfinite(information) || information <= 0)
+      throw std::runtime_error("invalid plane observation");
+    auto& plane = planes[id];
+    if (!plane.points.empty() && plane.information != information) throw std::runtime_error("inconsistent plane information");
+    plane.information = information;
+    plane.points.emplace_back(key, p);
+    plane.views.insert(key);
+  }
+  if (input.bad()) throw std::runtime_error("cannot read planes");
+  for (const auto& [id, plane] : planes) {
+    if (plane.views.size() < 2 || plane.points.size() < 4) throw std::runtime_error("plane cannot constrain relative poses");
+    auto factor = Smart::Plane(plane.information * plane.points.size());
+    for (const auto& [key, p] : plane.points) {
+      factor->add(p, key);
+      log << *plane.views.rbegin() << " " << id << " " << key << " " << p.transpose() << "\n";
     }
-  }
-  std::vector<Cell*> planes;
-  for (auto& entry : cells) {
-    Cell& c = entry.second;
-    if (c.views<3 || c.points.size()<15) continue;
-    const double n = c.points.size();
-    Matrix3 cov = c.second/n - (c.sum*c.sum.transpose())/(n*n);
-    Eigen::SelfAdjointEigenSolver<Matrix3> eig(cov,Eigen::EigenvaluesOnly);
-    if (eig.info()==Eigen::Success && eig.eigenvalues()[0]<0.0025 &&
-        eig.eigenvalues()[1]>0.15) planes.push_back(&c);
-  }
-  // Limit dense multiview Hessians per window. Sample across space.
-  size_t count = std::min<size_t>(16,planes.size());
-  for (size_t i=0;i<count;++i) {
-    const auto& pts = planes[i*planes.size()/count]->points;
-    auto f = Smart::Plane(500.0*pts.size());
-    for (const auto& [key,p] : pts) f->add(p,key);
-    for (const auto& [key,p] : pts)
-      log << scans.back().key << " " << i << " " << key << " " << p.transpose() << "\n";
-    graph.add(f);
+    graph.add(factor);
   }
 }

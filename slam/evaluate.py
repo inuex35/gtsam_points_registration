@@ -13,7 +13,7 @@ tr = poses(np.fromstring(line[3:],sep=' ')[None,:])[0]
 gt = np.linalg.inv(tr) @ poses(np.loadtxt(dataset/'poses/07.txt')) @ tr
 ref = gt[:,:3,3]
 print('frames, length (m)',len(gt),np.linalg.norm(np.diff(ref,axis=0),axis=1).sum())
-for stage in ('odom','between','registration','slam'):
+for stage in ('odom','registration','slam'):
     est = poses(np.loadtxt(stage+'.txt'))
     assert est.shape == gt.shape and np.isfinite(est).all()
     p = est[:,:3,3]

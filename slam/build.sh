@@ -11,6 +11,10 @@ export PATH="$P/bin:$PATH"
 mkdir -p build
 flags=(-std=c++17 -O3 -DNDEBUG -fopenmp -I"$D/include" -I"$B/include" -I"$D/thirdparty/nanoflann/include" -isystem "$P/include/eigen3" -isystem "$P/include/gtsam/3rdparty/cephes" -I"$B/registration")
 libs=(-L"$B" -Wl,-rpath,"$B" -lgtsam_points -lgtsam -ltbb -ltbbmalloc -lboost_serialization)
+if [[ ${1:-} == map ]]; then
+  c++ "${flags[@]}" scan_map.cpp "${libs[@]}" -o build/scan_map
+  exit 0
+fi
 c++ "${flags[@]}" prepare_kitti.cpp "${libs[@]}" -o build/prepare_kitti
 c++ "${flags[@]}" -c planes.cpp -o build/planes.o
 c++ "${flags[@]}" main.cpp build/planes.o "${libs[@]}" -o build/slam

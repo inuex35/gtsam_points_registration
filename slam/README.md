@@ -1,30 +1,86 @@
 # slam
 
-KITTI 07 LiDAR-only batch prototype. RegistrationOptimizer uses RegistrationFactor for GICP with rematching. Consecutive scans start from the previous motion. Every fifth frame searches earlier poses within 10 m and at least 80 m of travel away. Bidirectional overlap and cycle checks filter loops. Three batch solves start from identical odometry and share the same accepted loop pairs. The baseline uses BetweenFactor<Pose3> with heuristic noise and Huber loss on loops. The direct graph freezes GICP correspondences at each pairwise estimate with a 2 m gate and uses binary RegistrationFactor edges, without the baseline Huber loss. The third graph adds multi-view planes to the direct graph. All use a pose prior on frame zero. Proximity search relies on small drift. This run only covers sequence 07.
+## Batch registration
 
-SmartGeometryFactor is vendored from gtsam_points d5a114008. Each window uses five scans spaced two frames apart and shares one endpoint with the next window. Group points within 30 m in 3 m cells of the first scan frame using odometry. Require at least three views, 15 points, smallest covariance eigenvalue below 0.0025 m² and middle eigenvalue above 0.15 m². Use up to 16 cells per window. Scale each plane by 500 times its point count to convert mean squared thickness into a weighted sum. The scale is heuristic and the same raw data contributes to both costs. Associations remain fixed during batch optimization.
+Each consecutive frame pair is registered with GICP from identity. RegistrationOptimizer rebuilds RegistrationFactor correspondences before each LM step, both for pairwise odometry and for the joint solve. Frame zero is fixed with NonlinearEquality. There is no distance gate, overlap filter, automatic loop proposal, fitted plane selection, BetweenFactor baseline or hand-tuned robust loss. With no extra observations the graph is a chain. It cannot independently correct accumulated drift.
 
-Run from this folder in the original workspace. Set P to the Pixi prefix, D to the gtsam_points_registration source and B to its matching RegistrationFactor-enabled build if relocated. The tested build uses GTSAM RegistrationFactor 56a04e01f. Input is PointCloudCPU cache with 0.75 m sampling and 20-neighbor covariances.
+Run `slam CACHE FRAME_COUNT [LOOP_PAIRS|-] [PLANE_OBSERVATIONS]`. Both optional files use whitespace-separated rows. Give inputs distinct names from the outputs.
+
+- Loop pairs contain `target source` with zero-based nonadjacent frame IDs in increasing order. Each row adds a GICP edge initialized from odometry. Use `-` to omit loops when supplying planes. The caller is responsible for valid associations and sufficient initial overlap.
+- Plane rows contain `plane_id frame x y z information`. Coordinates are in the local scan frame. Supply one positive inverse variance per plane, repeated across its observations. SmartGeometryFactor uses mean squared thickness, so the scale is point count times information. Each group needs at least two views and four points to constrain a pose. The implementation is vendored from gtsam_points d5a114008.
+- `odom.txt` contains composed pairwise poses. `registration.txt` contains the joint registration result. `slam.txt` includes any supplied planes and equals registration when none are supplied.
+
+Run from this folder in the original workspace. Set P to the Pixi prefix, D to the gtsam_points_registration source and B to its matching RegistrationFactor-enabled build if relocated. The tested build uses GTSAM RegistrationFactor 56a04e01f. The final preparation arguments are input voxel width (0 keeps all points), covariance neighborhood size and normal/tangential variance ratio. Values below are example model settings.
 
 ```sh
 export ROOT=$(cd .. && pwd)
 bash build.sh
+python test_batch.py
 # Skip preparation if the sequence is already cached.
 mkdir -p "$ROOT/build/kitti/cache"
-build/prepare_kitti "$ROOT/build/datasets/kitti-odometry/dataset/sequences/07/velodyne" "$ROOT/build/kitti/cache"
-mkdir -p build/replay
-cd build/replay
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ../slam "$ROOT/build/kitti/cache" 1101
-"$ROOT/.pixi/envs/default/bin/python" ../../evaluate.py "$ROOT/build/kitti/cache" "$ROOT/build/datasets/kitti-odometry/dataset"
-PYTHONPATH="$ROOT/build/registration-check/vidlib" ~/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu/bin/python ../../plot.py
+build/prepare_kitti "$ROOT/build/datasets/kitti-odometry/dataset/sequences/07/velodyne" "$ROOT/build/kitti/cache" 0.75 20 0.001
+mkdir -p build/plain/replay
+(cd build/plain/replay
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ../../slam "$ROOT/build/kitti/cache" 1101
+"$ROOT/.pixi/envs/default/bin/python" ../../../evaluate.py "$ROOT/build/kitti/cache" "$ROOT/build/datasets/kitti-odometry/dataset"
+PYTHONPATH="$ROOT/build/registration-check/vidlib" ~/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu/bin/python ../../../plot.py)
 ```
 
 Each run replaces outputs in the current directory. Poses are row-major 3x4 transforms from scan to initial LiDAR frame. Evaluation converts KITTI camera poses to LiDAR and fits a rigid transform without scaling for ATE. Ground truth is used only after tracking. The PLY keeps one point per 0.35 m voxel after a 40 m range cut. Top view places positive x right and positive y up.
 
 ## Iridescence replay
 
-Run `./view.sh` from the slam folder in a desktop or WSLg session. The viewer uses the existing KITTI 07 cache and build/replay results. Override CACHE and RESULTS with absolute paths if needed. Set V to an Iridescence environment with a C++17 compiler, Eigen, GLFW and Iridescence (tested with 1.1.3 in the demo Pixi environment). The estimator can run independently of the viewer. Use `./view.sh --test` for a hidden render check on a working display. It writes overview.png and follow.png to the results folder. Adjust Map px, Scan px and Plane px independently of camera zoom.
+Run `./view.sh` from the slam folder in a desktop or WSLg session. The viewer uses the existing KITTI 07 cache and build/plain/replay results. Override CACHE and RESULTS with absolute paths if needed. Set V to an Iridescence environment with a C++17 compiler, Eigen, GLFW and Iridescence (tested with 1.1.3 in the demo Pixi environment). The estimator can run independently of the viewer. Use `./view.sh --test` for a hidden render check on a working display. It writes overview.png and follow.png to the results folder. Adjust Map px, Scan px and Plane px independently of camera zoom.
 
-The viewer opens on the final frame. Play restarts at frame zero. Scrub the timeline or jump to accepted loop pairs. Follow centers the camera on the sensor. Overview fits the trajectory. The orange, blue and green paths are odometry, registration and registration with planes. Lines are lifted one metre for visibility. Pink arches indicate accepted loops.
+The viewer opens on the final frame. Play restarts at frame zero. Scrub the timeline or jump to supplied loop pairs. Follow centers the camera on the sensor. Overview fits the trajectory. The orange, blue and green paths are odometry, registration and registration with planes. Lines are lifted one metre for visibility. Pink arches indicate supplied loops.
 
-The gray-blue map accumulates every fifth scan. Yellow shows the current scan. The map, scan and plane points always use the final combined poses. Trajectory checkboxes only toggle overlays. Plane colors cycle across observations in the most recently completed eight-frame interval. They identify local groups, not persistent landmarks. Playback at 1x targets 10 scans per second. It replays the batch solution and does not run online optimization.
+The gray-blue map accumulates every fifth scan. Yellow shows the current scan. The map, scan and plane points always use the final combined poses. Trajectory checkboxes only toggle overlays. Plane colors cycle across observations in the most recently completed observation group. They identify local groups, not persistent landmarks. Playback at 1x targets 10 scans per second. It replays the batch solution and does not run online optimization.
+
+## Scan-to-map odometry
+
+The C++ estimator reads point clouds only. It initializes each scan at the previous pose. Each Gauss–Newton iteration matches every source point to its Euclidean nearest neighbor in the full accumulated map using a dynamic KD-tree. ICP uses identity information. GICP uses the inverse sum of rotated source and map covariance. All input samples enter the map. Memory grows with the total number of points. Outliers can bias the result and repeated matches may oscillate. A step norm below 1e-4 ends the solve. At the 100-step limit the latest iterate is retained and the CSV records whether the step test passed.
+
+Use a Python environment with requirements-map.txt. Specify the GICP model explicitly with `--neighbors` and `--variance-ratio`. Optional `--voxel` samples each input once for both matching and mapping. The default is zero, which uses all points. Long raw sequences can exceed available RAM. KISS-ICP runs separately as an external benchmark with its own internal filtering. Its trajectory never enters either RegistrationFactor method. KITTI uses the recorded XYZ coordinates without elevation correction. TUM uses all positive depth pixels with a 525 px focal length. The TUM limit counts input frames before excluding timestamps beyond motion capture coverage.
+
+```sh
+python -m pip install -r requirements-map.txt
+bash build.sh map
+python test_map.py
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+model=(--neighbors 20 --variance-ratio 0.001)
+./run-map.sh ../build/datasets/kitti-odometry/dataset build/map07 --sequence 07 "${model[@]}" --voxel 1
+./run-map.sh ../build/datasets/nuscenes build/scene-0061 --format nuscenes --sequence scene-0061 "${model[@]}" --voxel 1
+./run-map.sh ../data/newer_01 build/newer --format newer "${model[@]}" --voxel 0.5
+./run-map.sh /path/to/rgbd_dataset_freiburg1_desk build/desk --format tum --limit 150 "${model[@]}" --voxel 0.08
+RESULTS="$PWD/build/map07" ./view.sh
+python score_map.py build/map07 build/scene-0061 --csv build/metrics.csv
+```
+
+To reuse a prepared cache run `build/scan_map build/map07 1101 icp build/map07/icp` or `build/scan_map build/map07 1101 gicp build/map07/gicp 20 0.001`. New caches store the same point set in both slots of the existing dense/source format. Regenerate old caches to remove prior sampling and range cuts. Use fresh result directories to keep earlier runs separate.
+
+Scoring uses the KISS-ICP metrics for rigidly aligned position ATE and relative errors over available 100–800 m segments. Step RMSE is the norm-based translation RMSE of consecutive relative pose errors. The viewer can switch the map poses independently of the trajectory overlays. Its map is an accumulated preview, not the full map used in the solver.
+
+KISS-ICP attribution is included in vendor/KISS-ICP-LICENSE. Dataset files are not included.
+
+Create a self-contained HTML trajectory comparison from completed runs with `python report_map.py build/map03 build/map04 build/map07 build/scene-*/ --output build/report`. Each row selects a sequence. Use the checkboxes and XY/XZ/YZ selector to inspect the tracks. Each estimated trajectory is rigidly aligned to reference positions for display. The relative metrics are computed on the original poses.
+
+### Optional Cauchy loss for scan-to-map
+
+Use `./run-map.sh --cauchy DATASET OUTPUT --neighbors 20 --variance-ratio 0.001 --voxel 1` or append `--cauchy` to either `build/scan_map` command. Use separate output directories for each loss. The default remains ordinary least squares. KISS-ICP and batch registration are unaffected.
+
+The optional mode uses a three-dimensional Cauchy residual model. At each iteration, compute squared residual lengths d² in the ICP or GICP information metric. Estimate s² as the median of d² divided by 5.127676810499494, the squared median radius of a standard 3-D Cauchy distribution. For coincident scans the implementation bounds s² from below at floating-point resolution. Multiply each information matrix by s² / (s² + d²) for the next Gauss–Newton solve. This is an iteratively reweighted step with scale and correspondences held fixed during that step. Re-estimating both after each update does not guarantee descent of a single fixed objective.
+
+All matches remain in the solve and all input samples still enter the map. The residual model assumes a common scale after whitening. A small fitted scale can suppress genuine motion when the initial alignment is poor. Check trajectory error, iterations and the convergence flag together.
+
+### Exact correspondence search and threading
+
+For Euclidean search, a cache exists only while registering one scan against the immutable map. A full query returns two neighbors. If the query has moved by distance h and the original second distance was b, every competitor is now at least b - h away. Reuse the first index only when its current distance is strictly smaller than that bound. Otherwise query again. This leaves correspondences free to change on every iteration. GICP always recomputes the rotated covariance and information.
+
+Set `OMP_NUM_THREADS` to control scan-to-map search threads. Each thread writes to the original source index. Scale estimation and the linear solve use the original point order. For a prepared KITTI 07 cache:
+
+```sh
+mkdir -p build/experiment
+OMP_NUM_THREADS=6 build/scan_map build/map07 100 gicp build/experiment/gicp 20 0.001 --cauchy
+```
+
+Run `bash build.sh map` and `python test_map.py` for end-to-end tests. ICP and GICP both select the Euclidean nearest neighbor. GICP evaluates the selected residual with the inverse combined covariance held fixed during each Gauss–Newton step.
