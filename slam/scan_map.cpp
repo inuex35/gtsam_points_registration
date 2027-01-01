@@ -14,6 +14,7 @@
 #include <gtsam_points/features/covariance_estimation.hpp>
 #include <nanoflann.hpp>
 #include "covariance.hpp"
+#include "lidar_ba.hpp"
 #include <Eigen/Cholesky>
 #include <chrono>
 #include <fstream>
@@ -208,13 +209,60 @@ Pose3 alignScan(const Scan& scan, const Map& map, Pose3 pose, Diagnostics& stats
 
 // Store one local cloud per frame. The order of points in the world index
 // matches the concatenated local arrays, even when optimized poses move.
-class RegistrationSLAM {
+class ScanHistory {
+protected:
   struct Cloud {
     Points points;
     Covs covs;
   };
   std::vector<Cloud> clouds;
   std::vector<size_t> offsets{0};
+  void append(Scan& scan) {
+    offsets.push_back(offsets.back() + scan.dense.size());
+    clouds.push_back({std::move(scan.dense), std::move(scan.denseCov)});
+  }
+
+  template <class Lookup>
+  void rebuild(Map& map, Lookup lookup) const {
+    map.points.resize(offsets.back());
+    if (!clouds.front().covs.empty()) map.covs.resize(offsets.back());
+    for (Key k = 0; k < clouds.size(); ++k) {
+      const auto T = lookup(k);
+      const Matrix3 R = T.rotation().matrix();
+      const auto& cloud = clouds[k];
+      for (size_t j = 0; j < cloud.points.size(); ++j) {
+        map.points[offsets[k] + j] = T.transformFrom(cloud.points[j]);
+        if (!cloud.covs.empty()) map.covs[offsets[k] + j] = R * cloud.covs[j] * R.transpose();
+      }
+    }
+    map.rebuildIndex();
+  }
+};
+
+class GeometrySLAM : private ScanHistory {
+  std::vector<Pose3> trajectory;
+  size_t first = 0;
+
+public:
+  const Pose3& pose(Key key) const { return trajectory.at(key); }
+
+  void update(Scan& scan, Map& map, const Pose3& initial, const BAConfig& config, bool last, std::ostream& log) {
+    append(scan);
+    trajectory.push_back(initial);
+    const size_t count = trajectory.size() - first;
+    if (count >= 2 && (count == config.window || last)) {
+      std::vector<const Points*> scans;
+      for (size_t k = first; k < clouds.size(); ++k) scans.push_back(&clouds[k].points);
+      std::vector<Pose3> poses(trajectory.begin() + first, trajectory.end());
+      adjustGeometry(config, first, scans, poses, log);
+      std::copy(poses.begin(), poses.end(), trajectory.begin() + first);
+      first = trajectory.size() - 1;
+    }
+    rebuild(map, [&](Key k) { return pose(k); });
+  }
+};
+
+class RegistrationSLAM : private ScanHistory {
   NonlinearFactorGraph graph;
   Values values;  // Key zero is a constant target and never enters Values.
 
@@ -248,20 +296,8 @@ public:
       values.insert(source, initial);
       values = LevenbergMarquardtOptimizer(graph, values).optimize();
     }
-    offsets.push_back(offsets.back() + scan.dense.size());
-    clouds.push_back({std::move(scan.dense), std::move(scan.denseCov)});
-    map.points.resize(offsets.back());
-    if (!clouds.front().covs.empty()) map.covs.resize(offsets.back());
-    for (Key k = 0; k < clouds.size(); ++k) {
-      const auto T = pose(k);
-      const Matrix3 R = T.rotation().matrix();
-      const auto& cloud = clouds[k];
-      for (size_t j = 0; j < cloud.points.size(); ++j) {
-        map.points[offsets[k] + j] = T.transformFrom(cloud.points[j]);
-        if (!cloud.covs.empty()) map.covs[offsets[k] + j] = R * cloud.covs[j] * R.transpose();
-      }
-    }
-    map.rebuildIndex();
+    append(scan);
+    rebuild(map, [&](Key k) { return pose(k); });
   }
 };
 
@@ -274,17 +310,27 @@ int main(int argc, char** argv) try {
   const bool gicp = argc > 3 && std::string(argv[3]) == "gicp";
   const int required = gicp ? 7 : 5;
   if (argc < required || (!gicp && std::string(argv[3]) != "icp"))
-    throw std::runtime_error("usage: scan_map CACHE COUNT {icp OUTPUT | gicp OUTPUT K VARIANCE_RATIO} [--cauchy] [--joint]");
+    throw std::runtime_error(
+      "usage: scan_map CACHE COUNT {icp OUTPUT | gicp OUTPUT K VARIANCE_RATIO} [--cauchy] [--joint | --ba WINDOW CELL_M SIGMA_M]");
   bool cauchy = false, joint = false;
+  BAConfig ba;
   for (int i = required; i < argc; ++i) {
     const std::string option(argv[i]);
     if (option == "--cauchy")
       cauchy = true;
     else if (option == "--joint")
       joint = true;
-    else
-      throw std::invalid_argument("unknown option: " + option);
+    else if (option == "--ba" && i + 3 < argc) {
+      const int window = std::stoi(argv[++i]);
+      ba.cell = std::stod(argv[++i]);
+      ba.sigma = std::stod(argv[++i]);
+      if (window < 2 || !std::isfinite(ba.cell) || ba.cell <= 0 || !std::isfinite(ba.sigma * ba.sigma) || ba.sigma <= 0 || ba.sigma * ba.sigma == 0)
+        throw std::invalid_argument("expected window >= 2 and positive cell and sigma");
+      ba.window = window;
+    } else
+      throw std::invalid_argument("unknown or incomplete option: " + option);
   }
+  if (joint && ba.window) throw std::invalid_argument("--ba and --joint are mutually exclusive");
   gtsam_points::CovarianceEstimationParams model;
   if (gicp) model = covarianceModel(argv[5], argv[6]);
   const int n = std::stoi(argv[2]);
@@ -296,20 +342,25 @@ int main(int argc, char** argv) try {
   log << "frame,steps,hits,source,map_points,ms,converged,final_step\n";
   Pose3 pose;
   RegistrationSLAM slam;
+  GeometrySLAM geometry;
   std::ofstream edges, online;
-  if (joint) {
+  if (joint || ba.window) {
     edges.exceptions(std::ios::failbit | std::ios::badbit);
     online.exceptions(std::ios::failbit | std::ios::badbit);
-    edges.open(std::string(argv[4]) + "_edges.csv");
+    edges.open(std::string(argv[4]) + (joint ? "_edges.csv" : "_windows.csv"));
     online.open(std::string(argv[4]) + "_online.txt");
-    edges << "target,source,matches\n";
+    edges << (joint ? "target,source,matches\n" : "first,last,lines,planes,points,rank,dof,optimized,iterations,cost_before,cost_after\n");
   }
   for (int i = 0; i < n; i++) {
     auto start = Clock::now();
     Scan scan(argv[1], i, gicp ? &model : nullptr);
     Diagnostics stats;
     if (i) pose = normalized(alignScan(scan, map, pose, stats, cauchy));
-    if (joint) {
+    if (ba.window) {
+      geometry.update(scan, map, pose, ba, i == n - 1, edges);
+      pose = geometry.pose(i);
+      savePose(online, pose);
+    } else if (joint) {
       slam.update(scan, map, pose, cauchy, edges);
       pose = slam.pose(i);
       savePose(online, pose);
@@ -318,11 +369,11 @@ int main(int argc, char** argv) try {
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     log << i << ',' << stats.steps << ',' << stats.hits << ',' << scan.source.size() << ',' << map.points.size() << ',' << ms << ','
         << (i == 0 || stats.converged) << ',' << stats.step << '\n';
-    if (!joint) savePose(out, pose);
+    if (!joint && !ba.window) savePose(out, pose);
     if (i % 100 == 0) std::cerr << i << " steps=" << stats.steps << " hits=" << stats.hits << " ms=" << ms << '\n';
   }
-  if (joint)
-    for (int i = 0; i < n; ++i) savePose(out, slam.pose(i));
+  if (joint || ba.window)
+    for (int i = 0; i < n; ++i) savePose(out, joint ? slam.pose(i) : geometry.pose(i));
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;

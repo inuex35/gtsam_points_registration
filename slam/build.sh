@@ -19,7 +19,8 @@ if [[ ${1:-} == test-smart ]]; then
   exit 0
 fi
 if [[ ${1:-} == map ]]; then
-  c++ "${flags[@]}" scan_map.cpp "${libs[@]}" -o build/scan_map
+  c++ "${flags[@]}" -c lidar_ba.cpp -o build/lidar_ba.o
+  c++ "${flags[@]}" scan_map.cpp build/lidar_ba.o "${libs[@]}" -o build/scan_map
   exit 0
 fi
 c++ "${flags[@]}" prepare_kitti.cpp "${libs[@]}" -o build/prepare_kitti

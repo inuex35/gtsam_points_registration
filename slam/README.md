@@ -1,5 +1,29 @@
 # slam
 
+## Scan-to-map frontend and local LiDAR bundle adjustment
+
+Run `bash build.sh map` first. For a quick example with the bundled Newer College sample:
+
+```sh
+OMP_NUM_THREADS=6 ./run-map.sh --ba 6 2.0 0.05 --cauchy ../data/newer_01 build/example-ba --format newer --neighbors 20 --variance-ratio 0.001 --voxel 0.5
+RESULTS="$PWD/build/example-ba" ./view.sh --ba
+```
+
+The three BA arguments are the number of scans per window (at least two), spatial cell width in metres and assumed isotropic point noise standard deviation in metres. Use a fresh result directory. The launcher runs an independent GICP baseline for comparison. To run only the new pipeline on an existing cache:
+
+```sh
+mkdir -p build/short-ba
+OMP_NUM_THREADS=6 build/scan_map build/map07 100 gicp build/short-ba/ba 20 0.001 --cauchy --ba 6 2.0 0.05
+```
+
+1. RegistrationFactor aligns the current scan to the accumulated map. The estimated poses initialize the backend. No registration edges, priors, motion measurements or external plane labels are added to the BA graph.
+2. Collect the window's dense points in the first scan frame. Points sharing a cubic cell are provisionally associated. Each cell is modeled by one Gaussian with known isotropic noise and zero to three free principal variances above the noise floor. Select the dimension d by minimum BIC, using 3d - d(d-1)/2 covariance parameters. The common mean cancels. This assumes one feature per cell and independent noise. Cell boundaries can split a surface, and unrelated returns can share a cell.
+3. Retain multi-view lines and planes with more than d+1 observations. Add one SmartGeometryFactor per group using local coordinates and scale N / sigma². Associations stay fixed during this solve. Cauchy weighting applies only to the frontend.
+4. Test local observability by eliminating each feature's offset and orientation from its point residual Jacobian and checking the rank of the pose information matrix with the first pose held fixed. A deficient window retains the frontend poses. Full numerical rank does not guarantee good conditioning or correct associations.
+5. Optimize the smart factors with LM, then express the solution relative to its first pose to preserve the original window anchor. Windows share one boundary frame. The final partial window runs if it contains at least two scans. Rebuild the map from the revised trajectory for subsequent matching. The map is unbounded and the index is rebuilt every frame. This prototype performs local BA without global loop correction.
+
+The launcher writes `baseline.txt`, `ba_online.txt` (each pose when first emitted), `ba.txt` (revised trajectory), and `ba_windows.csv` (factor counts, rank, optimization status and costs). In `ba.csv`, convergence refers to scan alignment, and frame time includes the map update and any BA solve. Run `python -m unittest test_map test_batch` to check the pipelines.
+
 ## RegistrationFactor-only SLAM
 
 Use `--joint` for a prototype that updates previous poses from scan-to-map matches. It uses only RegistrationFactor and anchors frame zero through its fixed-target constructor. It requires no plane observations, pair list or landmark variables.
