@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "lidar_ba.hpp"
-#include "vendor/smart_geometry_factor.hpp"
+#include <gtsam/slam/SmartGeometryFactor.h>
 #include <gtsam/nonlinear/PriorFactor.h>
 #include <Eigen/QR>
 #include <array>
@@ -9,7 +9,7 @@
 
 namespace {
 using namespace gtsam;
-using Smart = gtsam_points::SmartGeometryFactor3D;
+using Smart = gtsam::SmartGeometryFactor<Pose3>;
 
 struct Observation {
   Key key;

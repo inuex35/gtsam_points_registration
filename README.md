@@ -14,39 +14,29 @@ and coral the trajectory. Bars show the largest position revision per window (mm
 
 The map retains all points. The local backend does not perform global loop closure.
 
-## Installation
+## Quick start
 
-Use C++17 with OpenMP, CMake 3.22+, Eigen, Boost, TBB and GTSAM 4.3.
-Set `P` to your dependency prefix if it differs from `.pixi/envs/default`.
-See [build options](docs/registration.md) if GTSAM already includes RegistrationFactor.
+Install [Pixi](https://pixi.sh/) on Linux x86-64 or WSL2. The SLAM examples
+require a GTSAM package that provides both `RegistrationFactor` and
+`SmartGeometryFactor`. The current conda-forge GTSAM 4.3.0 build lacks both.
 
 ```bash
 git clone --branch feature/lidar-slam https://github.com/inuex35/gtsam_points_registration.git
 cd gtsam_points_registration
-git clone --single-branch --branch feature/registration-factor \
-  https://github.com/inuex35/gtsam.git build/registration-source
-git -C build/registration-source checkout f83ee28ecfa326cd4af85a4bb34fa4febd7c797f
-cmake -S . -B build/cpu -DCMAKE_BUILD_TYPE=Release \
-  -DGTSAM_POINTS_REGISTRATION_SOURCE="$PWD/build/registration-source"
-cmake --build build/cpu --parallel 4 --target gtsam_points
+pixi run demo
 ```
 
-## Quick start
+The demo builds the CPU pipeline, processes five bundled Newer College scans
+and writes [odometry and local BA](slam/README.md) scores to
+`slam/build/example-ba/metrics.csv`.
 
-Run local BA on the five bundled Newer College scans in a Python environment.
+| Command | Purpose |
+| --- | --- |
+| `pixi run build` | Build all CPU SLAM examples |
+| `pixi run test` | Check geometry derivatives and both SLAM pipelines |
+| `pixi run viewer` | Run the demo and open [Iridescence](docs/visualization.md) |
 
-```bash
-cd slam
-python -m pip install -r requirements-map.txt
-bash build.sh map
-OMP_NUM_THREADS=6 ./run-map.sh --ba 6 2.0 0.05 --cauchy \
-  ../data/newer_01 build/example-ba --format newer \
-  --neighbors 20 --variance-ratio 0.001 --voxel 0.5
-cat build/example-ba/metrics.csv
-```
-
-Compare `baseline` (GICP alone) and `ba` (revised poses) in the output.
-See the [SLAM guide](slam/README.md) for other modes and [Iridescence replay](docs/visualization.md).
+[Build with CMake](docs/registration.md#build-with-cmake)
 
 ## Performance
 

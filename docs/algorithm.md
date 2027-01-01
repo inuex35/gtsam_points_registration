@@ -32,16 +32,16 @@ The launcher writes `baseline.txt`, `ba_online.txt` (each pose when first emitte
 Each factor represents one shared geometric feature. Add points in their local frame and identify the pose with its key. Repeated keys accumulate into a single moment matrix. Complete the observations before inserting the factor into the graph.
 
 ```cpp
-auto plane = gtsam_points::SmartGeometryFactor3D::Plane();
+auto plane = gtsam::SmartGeometryFactor<gtsam::Pose3>::Plane();
 for (const auto& [key, localPoint] : observations) {
   plane->add(localPoint, key);
 }
 graph.add(plane);
 ```
 
-The cost is half the scale times the mean squared distance to the best-fitting feature. Use the number of points times the inverse variance as the scale to obtain a weighted sum. The 3D factories are `Plane()`, `Edge()` and `PointClusterFactor()`. The 2D factory is `SmartGeometryFactor2D::Line2D()`.
+The cost is half the scale times the mean squared distance to the best-fitting feature. Use the number of points times the inverse variance as the scale to obtain a weighted sum. The 3D factories are `Plane()`, `Edge()` and `PointClusterFactor()`. The 2D factory is `gtsam::SmartGeometryFactor<gtsam::Pose2>::Line2D()`.
 
-Run `bash build.sh test-smart` to check both dimensions. Numerical derivative tests use right-composed exponential coordinates and disable positive semidefinite projection to compare the analytical Hessian directly. The default solver projects the Hessian before passing it to GTSAM.
+Run `pixi run test` from the repository root to check both dimensions. Numerical derivative tests use right-composed exponential coordinates and disable positive semidefinite projection to compare the analytical Hessian directly. The default solver projects the Hessian before passing it to GTSAM.
 
 ## RegistrationFactor-only SLAM
 
@@ -52,7 +52,7 @@ Use `--joint` for a prototype that updates previous poses from scan-to-map match
 3. Append one factor per target frame. The temporary alignment factors are discarded. Pass only the incoming pose and its new factors to a persistent iSAM2 solver. All poses except frame zero can change. Associations and weights of graph factors stay fixed after insertion.
 4. Rebuild the world points, covariances and KD-tree from the original local scans and the updated poses before matching the next scan.
 
-Build with `bash build.sh map`. For an existing cache, run the following from this folder. The prefix selects output files and the count limits the run.
+For an existing cache, run the following from this folder. The prefix selects output files and the count limits the run.
 
 ```sh
 mkdir -p build/example
@@ -91,4 +91,4 @@ mkdir -p build/experiment
 OMP_NUM_THREADS=6 build/scan_map build/map07 100 gicp build/experiment/gicp 20 0.001 --cauchy
 ```
 
-Run `bash build.sh map` and `python test_map.py` for end-to-end tests. ICP and GICP both select the Euclidean nearest neighbor. GICP evaluates the selected residual with the inverse combined covariance held fixed during each Gauss–Newton step.
+Run `pixi run test` from the repository root for end-to-end tests. ICP and GICP both select the Euclidean nearest neighbor. GICP evaluates the selected residual with the inverse combined covariance held fixed during each Gauss–Newton step.

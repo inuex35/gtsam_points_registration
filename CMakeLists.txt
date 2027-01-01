@@ -11,6 +11,8 @@ endif()
 
 option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_TESTS_PCL "Build tests that require PCL" OFF)
+option(BUILD_SLAM "Build the CPU LiDAR SLAM examples" OFF)
+option(BUILD_SLAM_VIEWER "Build the optional Iridescence replay viewer" OFF)
 option(BUILD_DEMO "Build demo programs" OFF)
 option(BUILD_EXAMPLE "Build example programs" OFF)
 option(BUILD_TOOLS "Build tools" OFF)
@@ -289,6 +291,14 @@ if(BUILD_WITH_CUDA)
 endif()
 
 #Demo
+if(BUILD_SLAM_VIEWER)
+  include(cmake/slam_viewer.cmake)
+endif()
+
+if(BUILD_SLAM)
+  add_subdirectory(slam)
+endif()
+
 if(BUILD_DEMO)
   find_package(iridescence REQUIRED)
 

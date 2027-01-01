@@ -21,4 +21,4 @@ partial window. The reference poses come from the bundled graph.
 - [Iridescence replay](../docs/visualization.md)
 - [Build options, C++ API and offline registration](../docs/registration.md)
 
-Run `python test_map.py` after `bash build.sh map` to check all three modes.
+From the repository root, run `pixi run test` to check all three modes.

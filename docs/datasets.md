@@ -1,13 +1,10 @@
 # Datasets and evaluation
 
-Run these examples from `slam/` after [installation](../README.md#installation). Supply the paths to your local datasets.
+From the repository root, run `pixi run build`, then `pixi shell` and `cd slam`. Supply the paths to your local datasets.
 
-Use a Python environment with requirements-map.txt. Specify the GICP model explicitly with `--neighbors` and `--variance-ratio`. Optional `--voxel` samples each input once for both matching and mapping. The default is zero, which uses all points. Long raw sequences can exceed available RAM. KISS-ICP runs separately as an external benchmark with its own internal filtering. Its trajectory never enters either RegistrationFactor method. KITTI uses the recorded XYZ coordinates without elevation correction. TUM uses all positive depth pixels with a 525 px focal length. The TUM limit counts input frames before excluding timestamps beyond motion capture coverage.
+Specify the GICP model explicitly with `--neighbors` and `--variance-ratio`. Optional `--voxel` samples each input once for both matching and mapping. The default is zero, which uses all points. Long raw sequences can exceed available RAM. KISS-ICP runs separately as an external benchmark with its own internal filtering. Its trajectory never enters either RegistrationFactor method. KITTI uses the recorded XYZ coordinates without elevation correction. TUM uses all positive depth pixels with a 525 px focal length. The TUM limit counts input frames before excluding timestamps beyond motion capture coverage.
 
 ```sh
-python -m pip install -r requirements-map.txt
-bash build.sh map
-python test_map.py
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 model=(--neighbors 20 --variance-ratio 0.001)
 ./run-map.sh ../build/datasets/kitti-odometry/dataset build/map07 --sequence 07 "${model[@]}" --voxel 1

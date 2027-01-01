@@ -1,12 +1,12 @@
 #include "planes.hpp"
-#include "vendor/smart_geometry_factor.hpp"
+#include <gtsam/slam/SmartGeometryFactor.h>
 #include <map>
 #include <sstream>
 #include <set>
 using namespace gtsam;
 
 void addPlanes(NonlinearFactorGraph& graph, size_t frames, std::istream& input, std::ostream& log) {
-  using Smart = gtsam_points::SmartGeometryFactor<Pose3>;
+  using Smart = gtsam::SmartGeometryFactor<Pose3>;
   struct Plane {
     double information;
     std::vector<std::pair<Key, Point3>> points;

@@ -1,46 +1,51 @@
 # Registration and build options
 
-## Build with RegistrationFactor
+## Build with CMake
 
-Use a C++17 compiler, CMake 3.22+, Boost, Eigen and GTSAM. The example was
-tested with prebuilt GTSAM 4.3.0. If the installed GTSAM lacks
-`gtsam/slam/RegistrationFactor.h`, point CMake at the source tree below.
-Only the proposed factor is compiled against the installed GTSAM.
+From the repository root, use CMake 3.22+, a C++17 compiler with OpenMP,
+Boost, Eigen, TBB and GTSAM. Set `GTSAM_DIR` to the directory containing
+`GTSAMConfig.cmake` if CMake cannot find it. The SLAM examples expect these
+headers and their implementations in the same GTSAM installation.
+
+- `gtsam/slam/RegistrationFactor.h`
+- `gtsam/slam/SmartGeometryFactor.h`
+- `gtsam/nonlinear/IncrementalFixedLagSmoother.h`
 
 ```bash
-git clone --branch feature/lidar-slam https://github.com/inuex35/gtsam_points_registration.git
-cd gtsam_points_registration
-git clone --single-branch --branch feature/registration-factor \
-  https://github.com/inuex35/gtsam.git build/registration-source
-git -C build/registration-source checkout f83ee28ecfa326cd4af85a4bb34fa4febd7c797f
-cmake -S . -B build/cpu -DCMAKE_BUILD_TYPE=Release \
-  -DGTSAM_POINTS_REGISTRATION_SOURCE="$PWD/build/registration-source" \
-  -DBUILD_TESTS=ON
-cmake --build build/cpu --parallel 4 --target standard_scan_matching test_registration_optimizer
-./build/cpu/test_registration_optimizer
-./build/cpu/standard_scan_matching
+cmake -S . -B build/cpu -DCMAKE_BUILD_TYPE=Release -DBUILD_SLAM=ON
+cmake --build build/cpu --parallel 4 --target slam_examples
+cd slam
+python -m pip install -r requirements-map.txt
+python -m unittest test_map test_batch
 ```
 
-The headless example uses the bundled KITTI scans and prints the selected
-batch backend and the estimated relative poses. Run it from the repository
-root. If CMake cannot find GTSAM, set `GTSAM_DIR` to the directory containing
-`GTSAMConfig.cmake`.
+The executables go to `slam/build/`. Omit `-DBUILD_SLAM=ON` and build
+the `gtsam_points` target for the library alone. Without RegistrationFactor
+the library can still use integrated ICP/GICP factors with standard LM.
 
-If GTSAM already provides the factor, omit the second clone, checkout and
-`GTSAM_POINTS_REGISTRATION_SOURCE`. Without either source of the factor, the
-same API uses the existing integrated factors and standard LM. The package
-and CMake target retain the name `gtsam_points`.
+### Factor development
 
-The SLAM examples need the factor enabled. Run the SLAM quick start from
-the repository root in a Python environment. The build script expects a C++17
-compiler with OpenMP, Eigen, Boost, TBB and GTSAM. Set `P` to the dependency
-prefix if it differs from `.pixi/envs/default`. Set `B` to the absolute path
-of the CMake build directory if it differs from `build/cpu` or `build/gp-registration`.
+Pixi resolves GTSAM from conda-forge. A version number alone does not
+guarantee that both factors are present. After a package with both factors
+becomes available, run `pixi update gtsam` to refresh an existing environment.
+
+To test a local GTSAM source tree before packaging, provide the target-first
+RegistrationFactor header and implementation and the header-only
+SmartGeometryFactor under `gtsam/slam/`. The source tree stays local.
+Use the same GTSAM ABI as the installed library.
+
+```bash
+pixi run configure -DGTSAM_POINTS_REGISTRATION_SOURCE=/path/to/gtsam
+pixi run demo
+```
+
+CMake remembers this path in `build/pixi`. Clear the override with
+`pixi run configure -DGTSAM_POINTS_REGISTRATION_SOURCE=` to use the installed factors.
 
 ## Batch registration
 
 `RegistrationOptimizer` updates point matches before each Levenberg–Marquardt
-iteration. With the proposed `gtsam::RegistrationFactor`, each iteration uses
+iteration. With `gtsam::RegistrationFactor`, each iteration uses
 a new factor with fixed point pairs and information matrices. Every damping
 trial in that iteration sees the same measurements. The next iteration carries
 over the damping parameter and can change the matches.
@@ -86,14 +91,13 @@ Each consecutive frame pair is registered with GICP from identity. RegistrationO
 Run `slam CACHE FRAME_COUNT [LOOP_PAIRS|-] [PLANE_OBSERVATIONS]`. Both optional files use whitespace-separated rows. Give inputs distinct names from the outputs.
 
 - Loop pairs contain `target source` with zero-based nonadjacent frame IDs in increasing order. Each row adds a GICP edge initialized from odometry. Use `-` to omit loops when supplying planes. The caller is responsible for valid associations and sufficient initial overlap.
-- Plane rows contain `plane_id frame x y z information`. Coordinates are in the local scan frame. Supply one positive inverse variance per plane, repeated across its observations. SmartGeometryFactor uses mean squared thickness, so the scale is point count times information. Each group needs at least two views and four points to constrain a pose. The local implementation is adapted from gtsam_points d5a114008.
+- Plane rows contain `plane_id frame x y z information`. Coordinates are in the local scan frame. Supply one positive inverse variance per plane, repeated across its observations. SmartGeometryFactor uses mean squared thickness, so the scale is point count times information. Each group needs at least two views and four points to constrain a pose. Plane observations use GTSAM SmartGeometryFactor.
 - `odom.txt` contains composed pairwise poses. `registration.txt` contains the joint registration result. `slam.txt` includes any supplied planes and equals registration when none are supplied.
 
-Run from the `slam/` folder in the original workspace. Set P to the Pixi prefix, D to the gtsam_points_registration source and B to its matching RegistrationFactor-enabled build if relocated. The tested build uses GTSAM RegistrationFactor 56a04e01f. The final preparation arguments are input voxel width (0 keeps all points), covariance neighborhood size and normal/tangential variance ratio. Values below are example model settings.
+Run from `slam/` after building the CPU examples. The final preparation arguments are input voxel width (0 keeps all points), covariance neighborhood size and normal/tangential variance ratio. Values below are example model settings.
 
 ```sh
 export ROOT=$(cd .. && pwd)
-bash build.sh
 python test_batch.py
 # Skip preparation if the sequence is already cached.
 mkdir -p "$ROOT/build/kitti/cache"

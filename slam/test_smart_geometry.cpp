@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "vendor/smart_geometry_factor.hpp"
+#include <gtsam/slam/SmartGeometryFactor.h>
 #include <iostream>
 #include <stdexcept>
 
@@ -10,7 +10,7 @@ using Pose = Pose2;
 #else
 using Pose = Pose3;
 #endif
-using Smart = gtsam_points::SmartGeometryFactor<Pose>;
+using Smart = gtsam::SmartGeometryFactor<Pose>;
 using Tangent = Pose::TangentVector;
 
 void check(const Smart::shared_ptr& factor) {

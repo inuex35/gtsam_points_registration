@@ -1,6 +1,5 @@
 #!/bin/bash
 set -eu
-cd "$(dirname "$0")"
-V=${V:-$PWD/../.pixi/envs/demo}
-mkdir -p build
-"$V/bin/c++" -O2 -std=c++17 -isystem "$V/include/iridescence" -isystem "$V/include/eigen3" viewer.cpp -L"$V/lib" -Wl,-rpath,"$V/lib" -liridescence -lglfw -o build/viewer
+cd "$(dirname "$0")/.."
+cmake -S . -B build/graphics -DCMAKE_BUILD_TYPE=Release -DBUILD_SLAM_VIEWER=ON
+cmake --build build/graphics --target slam_viewer --parallel 3

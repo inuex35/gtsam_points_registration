@@ -1,0 +1,49 @@
+[workspace]
+name = "gtsam-points-registration"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+cmake = ">=3.22"
+ninja = "*"
+cxx-compiler = "*"
+gtsam = ">=4.3"
+eigen = "*"
+libboost-devel = "*"
+tbb-devel = "*"
+python = "3.12.*"
+numpy = "*"
+pillow = "*"
+
+[pypi-dependencies]
+kiss-icp = "==1.3.0"
+pyquaternion = "*"
+
+[feature.graphics.dependencies]
+git = "*"
+glfw = "*"
+glm = "*"
+libgl-devel = "*"
+libopengl-devel = "*"
+libglx-devel = "*"
+libjpeg-turbo = "*"
+libpng = "*"
+zlib = "*"
+
+[environments]
+default = { solve-group = "slam" }
+graphics = { features = ["graphics"], solve-group = "slam" }
+
+[tasks]
+configure = "cmake -S . -B build/pixi -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SLAM=ON"
+build = { depends-on = ["configure"], cmd = "cmake --build build/pixi --target slam_examples --parallel 4" }
+check-geometry = { depends-on = ["build"], cmd = "cmake --build build/pixi --target check_smart_geometry --parallel 2" }
+test = { depends-on = ["check-geometry"], cwd = "slam", cmd = "python -m unittest test_map test_batch", env = { OMP_NUM_THREADS = "4", OPENBLAS_NUM_THREADS = "1" } }
+build-map = { depends-on = ["configure"], cmd = "cmake --build build/pixi --target scan_map --parallel 4" }
+demo = { depends-on = ["build-map"], cwd = "slam", cmd = "./run-map.sh --ba 6 2.0 0.05 --cauchy ../data/newer_01 build/example-ba --format newer --neighbors 20 --variance-ratio 0.001 --voxel 0.5", env = { OMP_NUM_THREADS = "4" } }
+viewer = { depends-on = ["demo"], cmd = "pixi run -e graphics replay" }
+
+[feature.graphics.tasks]
+configure-viewer = "cmake -S . -B build/graphics -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SLAM_VIEWER=ON"
+build-viewer = { depends-on = ["configure-viewer"], cmd = "cmake --build build/graphics --target slam_viewer --parallel 3" }
+replay = { depends-on = ["build-viewer"], cwd = "slam", cmd = 'RESULTS="$PWD/build/example-ba" ./view.sh --ba' }
