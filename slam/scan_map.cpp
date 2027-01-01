@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Scan-to-map odometry. Exact nearest-neighbor ICP and GICP.
+// Scan-to-map odometry. Exact nearest-neighbor GICP.
 #include <algorithm>
 #include <map>
 #include <limits>
@@ -9,7 +9,6 @@
 #include <gtsam/slam/RegistrationFactor.h>
 #include <gtsam/linear/HessianFactor.h>
 #include <gtsam/nonlinear/Values.h>
-#include <gtsam/nonlinear/ISAM2.h>
 #include <memory>
 #include <gtsam_points/features/covariance_estimation.hpp>
 #include <nanoflann.hpp>
@@ -54,8 +53,6 @@ struct Map {
   };
   std::vector<std::unique_ptr<Block>> blocks;
   std::unique_ptr<Block> active;
-
-  void rebuildIndex() { active = std::make_unique<Block>(points, 0); }
 
   void append(const Points& scan, const Covs& covariance, const Pose3& pose) {
     const Matrix3 R = pose.rotation().matrix();
@@ -116,7 +113,7 @@ struct Map {
 struct Scan {
   Points dense, source;
   Covs denseCov, sourceCov;
-  Scan(const std::string& dir, int frame, const gtsam_points::CovarianceEstimationParams* model) {
+  Scan(const std::string& dir, int frame, const gtsam_points::CovarianceEstimationParams& model) {
     std::ostringstream name;
     name << dir << "/" << std::setw(6) << std::setfill('0') << frame << ".bin";
     std::ifstream f(name.str(), std::ios::binary | std::ios::ate);
@@ -136,12 +133,11 @@ struct Scan {
     for (const auto* cloud : {&dense, &source})
       for (const auto& p : *cloud)
         if (!p.allFinite()) throw std::runtime_error("invalid point in " + name.str());
-    if (!model) return;
-    if (n < static_cast<unsigned>(model->k_neighbors)) throw std::runtime_error("insufficient covariance samples");
+    if (n < static_cast<unsigned>(model.k_neighbors)) throw std::runtime_error("insufficient covariance samples");
     // Estimate once on the denser cloud. Sparse samples are a subset of it.
     std::vector<Vector4> pts;
     for (const auto& p : dense) pts.push_back(p.homogeneous());
-    auto covs = gtsam_points::estimate_covariances(pts.data(), pts.size(), *model);
+    auto covs = gtsam_points::estimate_covariances(pts.data(), pts.size(), model);
     denseCov.reserve(n);
     for (const auto& cov : covs) denseCov.emplace_back(cov.topLeftCorner<3, 3>());
     // Current caches store the same samples twice. Only older caches
@@ -206,12 +202,9 @@ matchScan(const Scan& scan, const Map& map, const Pose3& pose, std::vector<Map::
       failed = true;
       continue;
     }
-    Matrix3 W = Matrix3::Identity();
-    if (!scan.sourceCov.empty()) {
-      Matrix3 cov = map.covs[j] + R * scan.sourceCov[i] * R.transpose();
-      W = cov.inverse();
-      W = ((W + W.transpose()) * 0.5).eval();
-    }
+    const Matrix3 cov = map.covs[j] + R * scan.sourceCov[i] * R.transpose();
+    const Matrix3 inverse = cov.inverse();
+    const Matrix3 W = (inverse + inverse.transpose()) * 0.5;
     if (cauchy) {
       const Vector3 residual = world - map.points[j];
       const double d2 = residual.dot(W * residual);
@@ -256,34 +249,6 @@ struct Cloud {
   Covs covs;
 };
 
-// Store one local cloud per frame. The order of points in the world index
-// matches the concatenated local arrays, even when optimized poses move.
-class ScanHistory {
-protected:
-  std::vector<Cloud> clouds;
-  std::vector<size_t> offsets{0};
-  void append(Scan& scan) {
-    offsets.push_back(offsets.back() + scan.dense.size());
-    clouds.push_back({std::move(scan.dense), std::move(scan.denseCov)});
-  }
-
-  template <class Lookup>
-  void rebuild(Map& map, Lookup lookup) const {
-    map.points.resize(offsets.back());
-    if (!clouds.front().covs.empty()) map.covs.resize(offsets.back());
-    for (Key k = 0; k < clouds.size(); ++k) {
-      const auto T = lookup(k);
-      const Matrix3 R = T.rotation().matrix();
-      const auto& cloud = clouds[k];
-      for (size_t j = 0; j < cloud.points.size(); ++j) {
-        map.points[offsets[k] + j] = T.transformFrom(cloud.points[j]);
-        if (!cloud.covs.empty()) map.covs[offsets[k] + j] = R * cloud.covs[j] * R.transpose();
-      }
-    }
-    map.rebuildIndex();
-  }
-};
-
 class GeometrySLAM {
   std::vector<Pose3> trajectory;
   std::vector<Cloud> window;
@@ -306,7 +271,7 @@ public:
       std::copy(poses.begin(), poses.end(), trajectory.begin() + first);
       // The previous window already indexed the shared, fixed anchor.
       map.points.resize(fixedPoints);
-      if (!map.covs.empty()) map.covs.resize(fixedPoints);
+      map.covs.resize(fixedPoints);
       for (size_t i = first ? 1 : 0; i < window.size(); ++i)
         map.append(window[i].points, window[i].covs, poses[i]);
       window.erase(window.begin(), window.end() - 1);
@@ -318,67 +283,23 @@ public:
   }
 };
 
-class RegistrationSLAM : private ScanHistory {
-  ISAM2 isam;
-  Values values;  // Key zero is a constant target and never enters Values.
-
-public:
-  Pose3 pose(Key k) const { return k == 0 ? Pose3() : values.at<Pose3>(k); }
-
-  void update(Scan& scan, Map& map, const Pose3& initial, bool cauchy, std::ostream& edges) {
-    const Key source = clouds.size();
-    if (source) {
-      // Re-match at the final scan pose. Use one robust scale for the scan,
-      // then express each measurement and its information in the target frame.
-      std::vector<Map::Neighbor> neighbors(scan.source.size());
-      auto matches = matchScan(scan, map, initial, neighbors, cauchy);
-      std::map<Key, RegistrationFactor::Correspondences> groups;
-      std::vector<Matrix3> rotations;
-      for (Key k = 0; k < source; ++k) rotations.push_back(pose(k).rotation().matrix());
-      for (size_t i = 0; i < matches.size(); ++i) {
-        const size_t j = neighbors[i].id;
-        const Key target = std::upper_bound(offsets.begin(), offsets.end(), j) - offsets.begin() - 1;
-        const auto& R = rotations[target];
-        const Matrix3 W = R.transpose() * matches[i].information * R;
-        groups[target].push_back({clouds[target].points[j - offsets[target]], matches[i].source, 0.5 * (W + W.transpose())});
-      }
-      NonlinearFactorGraph graph;
-      for (auto& [target, pairs] : groups) {
-        edges << target << ',' << source << ',' << pairs.size() << '\n';
-        if (target == 0)
-          graph.emplace_shared<RegistrationFactor>(Pose3(), source, std::move(pairs));
-        else
-          graph.emplace_shared<RegistrationFactor>(target, source, std::move(pairs));
-      }
-      Values added;
-      added.insert(source, initial);
-      isam.update(graph, added);
-      values = isam.calculateEstimate();
-    }
-    append(scan);
-    rebuild(map, [&](Key k) { return pose(k); });
-  }
-};
-
 void savePose(std::ostream& out, const Pose3& pose) {
   const auto T = pose.matrix();
   for (int j = 0; j < 12; j++) out << std::setprecision(16) << T(j / 4, j % 4) << (j == 11 ? '\n' : ' ');
 }
 
 int main(int argc, char** argv) try {
-  const bool gicp = argc > 3 && std::string(argv[3]) == "gicp";
-  const int required = gicp ? 7 : 5;
-  if (argc < required || (!gicp && std::string(argv[3]) != "icp"))
-    throw std::runtime_error(
-      "usage: scan_map CACHE COUNT {icp OUTPUT | gicp OUTPUT K VARIANCE_RATIO} [--cauchy] [--joint | --ba WINDOW CELL_M SIGMA_M]");
-  bool cauchy = false, joint = false;
+  if (argc < 6)
+    throw std::runtime_error("usage: scan_map CACHE COUNT OUTPUT K VARIANCE_RATIO [--cauchy] [--ba WINDOW CELL_M SIGMA_M]");
+  const std::string output = argv[3];
+  auto model = covarianceModel(argv[4], argv[5]);
+  model.num_threads = omp_get_max_threads();
+  bool cauchy = false;
   BAConfig ba;
-  for (int i = required; i < argc; ++i) {
+  for (int i = 6; i < argc; ++i) {
     const std::string option(argv[i]);
     if (option == "--cauchy")
       cauchy = true;
-    else if (option == "--joint")
-      joint = true;
     else if (option == "--ba" && i + 3 < argc) {
       const int window = std::stoi(argv[++i]);
       ba.cell = std::stod(argv[++i]);
@@ -389,53 +310,41 @@ int main(int argc, char** argv) try {
     } else
       throw std::invalid_argument("unknown or incomplete option: " + option);
   }
-  if (joint && ba.window) throw std::invalid_argument("--ba and --joint are mutually exclusive");
-  gtsam_points::CovarianceEstimationParams model;
-  if (gicp) {
-    model = covarianceModel(argv[5], argv[6]);
-    model.num_threads = omp_get_max_threads();
-  }
   const int n = std::stoi(argv[2]);
   Map map;
   if (n < 2) throw std::runtime_error("invalid count");
-  std::ofstream out(std::string(argv[4]) + ".txt"), log(std::string(argv[4]) + ".csv");
+  std::ofstream out(output + ".txt"), log(output + ".csv");
   out.exceptions(std::ios::failbit | std::ios::badbit);
   log.exceptions(std::ios::failbit | std::ios::badbit);
   log << "frame,steps,hits,source,map_points,ms,converged,final_step\n";
   Pose3 pose;
-  RegistrationSLAM slam;
   GeometrySLAM geometry;
-  std::ofstream edges, online;
-  if (joint || ba.window) {
-    edges.exceptions(std::ios::failbit | std::ios::badbit);
+  std::ofstream windows, online;
+  if (ba.window) {
+    windows.exceptions(std::ios::failbit | std::ios::badbit);
     online.exceptions(std::ios::failbit | std::ios::badbit);
-    edges.open(std::string(argv[4]) + (joint ? "_edges.csv" : "_windows.csv"));
-    online.open(std::string(argv[4]) + "_online.txt");
-    edges << (joint ? "target,source,matches\n" : "first,last,lines,planes,points,rank,dof,optimized,updates,cost_before,cost_after,active_poses\n");
+    windows.open(output + "_windows.csv");
+    online.open(output + "_online.txt");
+    windows << "first,last,lines,planes,points,rank,dof,optimized,updates,cost_before,cost_after,active_poses\n";
   }
   for (int i = 0; i < n; i++) {
     auto start = Clock::now();
-    Scan scan(argv[1], i, gicp ? &model : nullptr);
+    Scan scan(argv[1], i, model);
     Diagnostics stats;
     if (i) pose = normalized(alignScan(scan, map, pose, stats, cauchy));
     if (ba.window) {
-      geometry.update(scan, map, pose, ba, i == n - 1, edges);
+      geometry.update(scan, map, pose, ba, i == n - 1, windows);
       pose = geometry.pose(i);
-      savePose(online, pose);
-    } else if (joint) {
-      slam.update(scan, map, pose, cauchy, edges);
-      pose = slam.pose(i);
-      savePose(online, pose);
     } else
       map.insert(scan.dense, scan.denseCov, pose);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     log << i << ',' << stats.steps << ',' << stats.hits << ',' << scan.source.size() << ',' << map.points.size() << ',' << ms << ','
         << (i == 0 || stats.converged) << ',' << stats.step << '\n';
-    if (!joint && !ba.window) savePose(out, pose);
+    savePose(ba.window ? online : out, pose);
     if (i % 100 == 0) std::cerr << i << " steps=" << stats.steps << " hits=" << stats.hits << " ms=" << ms << '\n';
   }
-  if (joint || ba.window)
-    for (int i = 0; i < n; ++i) savePose(out, joint ? slam.pose(i) : geometry.pose(i));
+  if (ba.window)
+    for (int i = 0; i < n; ++i) savePose(out, geometry.pose(i));
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;

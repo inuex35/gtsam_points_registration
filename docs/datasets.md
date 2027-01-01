@@ -2,7 +2,7 @@
 
 From the repository root, run `pixi run build`, then `pixi shell` and `cd slam`. Supply the paths to your local datasets.
 
-Specify the GICP model explicitly with `--neighbors` and `--variance-ratio`. Optional `--voxel` samples each input once for both matching and mapping. The default is zero, which uses all points. Long raw sequences can exceed available RAM. KISS-ICP runs separately as an external benchmark with its own internal filtering. Its trajectory never enters either RegistrationFactor method. KITTI uses the recorded XYZ coordinates without elevation correction. TUM uses all positive depth pixels with a 525 px focal length. The TUM limit counts input frames before excluding timestamps beyond motion capture coverage.
+Specify the GICP model explicitly with `--neighbors` and `--variance-ratio`. Optional `--voxel` samples each input once for both matching and mapping. The default is zero, which uses all points. Long raw sequences can exceed available RAM. The Python tools use KISS-ICP for dataset access, voxel sampling and evaluation. KITTI uses the recorded XYZ coordinates without elevation correction. TUM uses all positive depth pixels with a 525 px focal length. The TUM limit counts input frames before excluding timestamps beyond motion capture coverage.
 
 ```sh
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
@@ -15,9 +15,9 @@ RESULTS="$PWD/build/map07" ./view.sh
 python score_map.py build/map07 build/scene-0061 --csv build/metrics.csv
 ```
 
-To reuse a prepared cache run `build/scan_map build/map07 1101 icp build/map07/icp` or `build/scan_map build/map07 1101 gicp build/map07/gicp 20 0.001`. New caches store the same point set in both slots of the existing dense/source format. Regenerate old caches to remove prior sampling and range cuts. Use fresh result directories to keep earlier runs separate.
+To reuse a prepared cache run `build/scan_map build/map07 1101 build/map07/baseline 20 0.001`. For [local BA](algorithm.md), add `--ba 6 2 0.05` before the dataset path in the launcher examples. New caches store the same point set in both slots of the existing dense/source format. Regenerate old caches to remove prior sampling and range cuts. Use fresh result directories to keep earlier runs separate.
 
-Scoring uses the KISS-ICP metrics for rigidly aligned position ATE and relative errors over available 100–800 m segments. Step RMSE is the norm-based translation RMSE of consecutive relative pose errors. The viewer can switch the map poses independently of the trajectory overlays. Its map is an accumulated preview, not the full map used in the solver.
+Scoring uses the KISS-ICP metrics for rigidly aligned position ATE and relative errors over available 100–800 m segments. Step RMSE is the norm-based translation RMSE of consecutive relative pose errors. In BA mode, the viewer can switch the map poses independently of the trajectory overlays. Its map is an accumulated preview, not the full map used in the solver.
 
 KISS-ICP attribution is included in [the vendor license](../slam/vendor/KISS-ICP-LICENSE). Only the small sample datasets are bundled.
 

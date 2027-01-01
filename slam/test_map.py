@@ -26,7 +26,7 @@ class RegistrationTest(unittest.TestCase):
                 write_scan(path, i, points + rng.normal(0, 0.04, points.shape), 0)
             exe = Path(__file__).parent.resolve() / "build/scan_map"
             subprocess.run(
-                [str(exe), d, "20", "gicp", str(path / "gicp"), "20", "0.001"],
+                [str(exe), d, "20", str(path / "gicp"), "20", "0.001"],
                 check=True,
             )
             with (path / "gicp.csv").open() as f:
@@ -52,30 +52,26 @@ class RegistrationTest(unittest.TestCase):
         with TemporaryDirectory() as d:
             path = Path(d)
             write_scan(path, 0, target, 0)
-            for method in ["icp", "gicp"]:
-                with self.subTest(method=method):
-                    cmd = [str(exe), d, "2", method, str(path / method)]
-                    if method == "gicp":
-                        cmd.extend(["20", "0.001"])
-                    write_scan(path, 1, source, 0)
-                    subprocess.run(cmd, check=True)
-                    raw = read(path / (method + ".txt"))[1, :3, 3]
-                    subprocess.run([*cmd, "--cauchy"], check=True)
-                    robust = read(path / (method + ".txt"))[1, :3, 3]
-                    self.assertLess(
-                        np.linalg.norm(robust - motion), np.linalg.norm(raw - motion)
-                    )
-                    np.testing.assert_allclose(robust, motion, atol=0.002)
-                    with (path / (method + ".csv")).open() as f:
-                        self.assertEqual(
-                            int(list(csv.DictReader(f))[1]["hits"]), len(source)
-                        )
-                    # Zero median, including a scan with only exact matches.
-                    write_scan(path, 1, target, 0)
-                    subprocess.run([*cmd, "--cauchy"], check=True)
-                    np.testing.assert_allclose(
-                        read(path / (method + ".txt"))[1], np.eye(4), atol=1e-12
-                    )
+            cmd = [exe, d, "2", path / "gicp", "20", "0.001"]
+            write_scan(path, 1, source, 0)
+            subprocess.run(cmd, check=True)
+            raw = read(path / "gicp.txt")[1, :3, 3]
+            subprocess.run([*cmd, "--cauchy"], check=True)
+            robust = read(path / "gicp.txt")[1, :3, 3]
+            self.assertLess(
+                np.linalg.norm(robust - motion), np.linalg.norm(raw - motion)
+            )
+            np.testing.assert_allclose(robust, motion, atol=0.002)
+            with (path / "gicp.csv").open() as f:
+                self.assertEqual(
+                    int(list(csv.DictReader(f))[1]["hits"]), len(source)
+                )
+            # Zero median, including a scan with only exact matches.
+            write_scan(path, 1, target, 0)
+            subprocess.run([*cmd, "--cauchy"], check=True)
+            np.testing.assert_allclose(
+                read(path / "gicp.txt")[1], np.eye(4), atol=1e-12
+            )
 
     def test_search_threads(self):
         rng = np.random.default_rng(22)
@@ -93,7 +89,6 @@ class RegistrationTest(unittest.TestCase):
                                 exe,
                                 d,
                                 "4",
-                                "gicp",
                                 path / threads,
                                 "20",
                                 ".001",
@@ -109,7 +104,7 @@ class RegistrationTest(unittest.TestCase):
                         read(path / "3.txt")[-1, :3, 3], [0.03, 0, 0], atol=1e-5
                     )
             invalid = subprocess.run(
-                [exe, d, "4", "icp", path / "invalid", "--unknown"],
+                [exe, d, "4", path / "invalid", "20", ".001", "--unknown"],
                 capture_output=True,
                 check=False,
             )
@@ -130,7 +125,7 @@ class RegistrationTest(unittest.TestCase):
         exe = Path(__file__).parent.resolve() / "build/scan_map"
         with TemporaryDirectory() as d:
             path = Path(d)
-            cmd = [exe, d, "12", "icp", path / "ba", "--ba", "4", "1", "0.01"]
+            cmd = [exe, d, "12", path / "ba", "20", ".001", "--ba", "4", "1", "0.01"]
             for case in ["full", "planar", "empty"]:
                 with self.subTest(case=case):
                     target = np.vstack(patches) if case == "full" else patches[0]
@@ -169,8 +164,6 @@ class RegistrationTest(unittest.TestCase):
                             self.assertEqual(int(r["active_poses"]), 0)
                             self.assertLess(int(r["rank"]), int(r["dof"]))
                             np.testing.assert_array_equal(final, online)
-            bad = subprocess.run([*cmd, "--joint"], capture_output=True, check=False)
-            self.assertNotEqual(bad.returncode, 0)
 
     def test_window_index_matches_single_tree(self):
         # Tiny cells isolate all samples, so BA leaves the poses untouched.
@@ -188,7 +181,7 @@ class RegistrationTest(unittest.TestCase):
                 counts.append(len(scan))
             for window in ("4", "27"):
                 subprocess.run(
-                    [exe, d, "27", "gicp", path / window, "20", "0.001",
+                    [exe, d, "27", path / window, "20", "0.001",
                      "--cauchy", "--ba", window, "0.0001", "0.01"],
                     check=True,
                 )
@@ -198,46 +191,6 @@ class RegistrationTest(unittest.TestCase):
                 with (path / f"{window}_windows.csv").open() as f:
                     self.assertTrue(all(r["optimized"] == "0" for r in csv.DictReader(f)))
             np.testing.assert_allclose(read(path / "4.txt"), read(path / "27.txt"), rtol=0, atol=1e-10)
-
-    def test_joint_registration(self):
-        rng = np.random.default_rng(83)
-        points = rng.uniform(-3, 3, (200, 3))
-        exe = Path(__file__).parent.resolve() / "build/scan_map"
-        with TemporaryDirectory() as d:
-            path = Path(d)
-            for i in range(6):
-                scan = points - [0.03 * i, 0, 0] + rng.normal(0, 0.01, points.shape)
-                write_scan(path, i, scan, 0)
-            for model in ["icp", "gicp"]:
-                with self.subTest(model=model):
-                    cmd = [exe, d, "6", model, path / model]
-                    if model == "gicp":
-                        cmd.extend(["20", ".001", "--cauchy"])
-                    subprocess.run([*cmd, "--joint"], check=True)
-                    final = read(path / (model + ".txt"))
-                    online = read(path / (model + "_online.txt"))
-                    np.testing.assert_array_equal(final[0], np.eye(4))
-                    np.testing.assert_array_equal(final[-1], online[-1])
-                    self.assertGreater(np.linalg.norm(final[1:-1] - online[1:-1]), 1e-6)
-                    np.testing.assert_allclose(
-                        final[:, :3, 3], np.arange(6)[:, None] * [0.03, 0, 0], atol=0.01
-                    )
-                    with (path / (model + "_edges.csv")).open() as f:
-                        edges = list(csv.DictReader(f))
-                    groups = set()
-                    totals = np.zeros(6)
-                    for row in edges:
-                        a, b = int(row["target"]), int(row["source"])
-                        self.assertTrue(0 <= a < b < 6)
-                        self.assertNotIn((a, b), groups)
-                        groups.add((a, b))
-                        totals[b] += int(row["matches"])
-                    self.assertIn((0, 5), groups)
-                    self.assertIn((1, 5), groups)
-                    np.testing.assert_array_equal(totals[1:], np.full(5, len(points)))
-                    with (path / (model + ".csv")).open() as f:
-                        sizes = [int(r["map_points"]) for r in csv.DictReader(f)]
-                    self.assertEqual(sizes, [i * len(points) for i in range(1, 7)])
 
     def test_motion(self):
         rng = np.random.default_rng(754)
@@ -252,27 +205,23 @@ class RegistrationTest(unittest.TestCase):
                 poses.append(t)
                 local = (points - t[:3, 3]) @ t[:3, :3]
                 write_scan(path, i, local, 0.3)
-            for mode in ["icp", "gicp"]:
-                with self.subTest(mode=mode):
-                    exe = Path(__file__).parent.resolve() / "build/scan_map"
-                    cmd = [str(exe), d, str(len(poses)), mode, str(path / mode)]
-                    if mode == "gicp":
-                        cmd.extend(["20", "0.001"])
-                    subprocess.run(cmd, check=True)
-                    result = read(path / (mode + ".txt"))
-                    self.assertEqual(result.shape, (52, 4, 4))
-                    self.assertLess(
-                        np.max(
-                            np.linalg.norm(
-                                result[:, :3, 3] - np.array(poses)[:, :3, 3], axis=1
-                            )
-                        ),
-                        0.02,
+            exe = Path(__file__).parent.resolve() / "build/scan_map"
+            cmd = [exe, d, str(len(poses)), path / "gicp", "20", "0.001"]
+            subprocess.run(cmd, check=True)
+            result = read(path / "gicp.txt")
+            self.assertEqual(result.shape, (52, 4, 4))
+            self.assertLess(
+                np.max(
+                    np.linalg.norm(
+                        result[:, :3, 3] - np.array(poses)[:, :3, 3], axis=1
                     )
-                    self.assertLess(
-                        np.abs(result[:, :3, :3] - np.array(poses)[:, :3, :3]).max(),
-                        0.005,
-                    )
+                ),
+                0.02,
+            )
+            self.assertLess(
+                np.abs(result[:, :3, :3] - np.array(poses)[:, :3, :3]).max(),
+                0.005,
+            )
             # Reject truncated scans instead of recording an identity step.
             (path / "000001.bin").write_bytes(b"bad")
             self.assertNotEqual(

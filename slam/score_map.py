@@ -26,7 +26,16 @@ def delta(x):
     return np.linalg.inv(x[:-1]) @ x[1:]
 
 
-def score(folder, names):
+def score(folder, names=None):
+    if names is None:
+        # A reused folder may still contain BA files from an earlier run.
+        metrics = folder / "metrics.csv"
+        if metrics.exists():
+            with metrics.open() as stream:
+                has_ba = any(row["method"] == "ba" for row in csv.DictReader(stream))
+        else:
+            has_ba = (folder / "ba.txt").exists()
+        names = ["baseline", "ba_online", "ba"] if has_ba else ["baseline"]
     gt = read(folder / "reference.txt")
     length = np.linalg.norm(np.diff(gt[:, :3, 3], axis=0), axis=1).sum()
     for name in names:
@@ -39,7 +48,7 @@ def score(folder, names):
         rms = np.sqrt(np.mean(np.sum(err[:, :3, 3] ** 2, axis=1)))
         capped = None
         trace = folder / (name + ".csv")
-        if name in ("icp", "gicp", "baseline", "joint", "ba") and trace.exists():
+        if name in ("baseline", "ba") and trace.exists():
             with trace.open() as f:
                 iterations = list(csv.DictReader(f))
             if [int(x["frame"]) for x in iterations] != list(range(len(gt))):
@@ -61,7 +70,7 @@ def score(folder, names):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("folders", type=Path, nargs="+")
-    p.add_argument("--methods", nargs="+", default=["icp", "gicp", "kiss"])
+    p.add_argument("--methods", nargs="+")
     p.add_argument("--csv", type=Path)
     args = p.parse_args()
     rows = [r for folder in args.folders for r in score(folder, args.methods)]

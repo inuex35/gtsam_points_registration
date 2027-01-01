@@ -1,4 +1,4 @@
-"""Make identical scan inputs for the two RegistrationFactor map frontends."""
+"""Prepare a shared scan cache for GICP and local BA."""
 
 import argparse
 from pathlib import Path
@@ -28,9 +28,6 @@ def main():
     )
     ap.add_argument("--limit", type=int, default=150, help="TUM depth frame limit")
     ap.add_argument(
-        "--kiss", action="store_true", help="also run KISS-ICP as a reference"
-    )
-    ap.add_argument(
         "--voxel", type=float, default=0.0, help="optional input sampling in metres"
     )
     ap.add_argument("--neighbors", type=int, required=True)
@@ -53,35 +50,19 @@ def main():
     }
     voxel = args.voxel
     args.output.mkdir(parents=True, exist_ok=True)
-    if args.kiss:
-        from kiss_icp.config import load_config
-        from kiss_icp.kiss_icp import KissICP
-
-        config = load_config(None)
-        if voxel:
-            config.mapping.voxel_size = voxel
-        baseline = KissICP(config)
-    refs, estimates = [], []
+    refs = []
     for i, (points, t) in enumerate(inputs[args.format]()):
         write_scan(args.output, i, points, voxel)
         refs.append(t)
-        if args.kiss:
-            baseline.register_frame(points, np.array([]))
-            estimates.append(baseline.last_pose.copy())
     if len(refs) < 2:
         raise ValueError("insufficient frames")
 
-    def save(name, poses):
-        np.savetxt(args.output / name, np.array(poses)[:, :3].reshape(-1, 12))
-
-    save("reference.txt", refs)
+    np.savetxt(args.output / "reference.txt", np.array(refs)[:, :3].reshape(-1, 12))
     (args.output / "model.txt").write_text(f"{args.neighbors} {args.variance_ratio}\n")
     (args.output / "voxel.txt").write_text(str(voxel))
     (args.output / "rate.txt").write_text(
         str({"nuscenes": 20, "tum": 30, "newer": 1, "kitti": 10}[args.format])
     )
-    if args.kiss:
-        save("kiss.txt", estimates)
     print(args.output, len(refs), voxel)
 
 

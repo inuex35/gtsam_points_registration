@@ -20,12 +20,7 @@ find_package(OpenMP REQUIRED)
 # The Python launchers and tests look for executables in slam/build.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build")
 add_executable(scan_map scan_map.cpp lidar_ba.cpp)
-add_executable(prepare_kitti prepare_kitti.cpp)
-add_executable(slam main.cpp planes.cpp)
-foreach(target scan_map prepare_kitti slam)
-  target_link_libraries(${target} PRIVATE gtsam_points OpenMP::OpenMP_CXX TBB::tbb)
-endforeach()
-add_custom_target(slam_examples DEPENDS scan_map prepare_kitti slam)
+target_link_libraries(scan_map PRIVATE gtsam_points OpenMP::OpenMP_CXX TBB::tbb)
 
 foreach(dim 2 3)
   add_executable(test_smart_${dim} EXCLUDE_FROM_ALL test_smart_geometry.cpp)

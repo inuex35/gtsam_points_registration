@@ -7,7 +7,6 @@ import numpy as np
 
 from score_map import read, score
 
-methods = ["icp", "gicp", "kiss"]
 parser = argparse.ArgumentParser(
     description="Make an offline comparison of completed scan-to-map runs"
 )
@@ -30,7 +29,8 @@ data = []
 for d in folders:
     if not all(c.isalnum() or c in "._-" for c in d.name):
         raise ValueError("use a plain folder name")
-    rs = list(score(d, methods))
+    rs = list(score(d))
+    methods = [r["method"] for r in rs]
     records.extend(rs)
     ref = read(d / "reference.txt")[:, :3, 3]
     xyz = [ref] + [align(read(d / (s + ".txt"))[:, :3, 3], ref) for s in methods]
