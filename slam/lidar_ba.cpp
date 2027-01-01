@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "lidar_ba.hpp"
 #include "vendor/smart_geometry_factor.hpp"
-#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/PriorFactor.h>
 #include <Eigen/QR>
 #include <array>
 #include <map>
@@ -37,7 +37,7 @@ int dimension(const Vector3& eigenvalues, double n, double variance) {
   return rank;
 }
 
-// Test observability before LM damping or Hessian projection can hide a
+// Test observability before Hessian projection can hide a
 // nullspace. Eliminate translation and tilt of each fitted feature from the
 // point-to-feature Jacobian. Pose zero defines the coordinate system.
 void addInformation(
@@ -68,7 +68,7 @@ void addInformation(
 }
 }  // namespace
 
-void adjustGeometry(
+void GeometrySmoother::update(
   const BAConfig& config,
   size_t first,
   const std::vector<const std::vector<Point3>*>& scans,
@@ -76,13 +76,16 @@ void adjustGeometry(
   std::ostream& log) {
   const size_t count = scans.size();
   const Pose3 anchor = poses.front();
+  // Map coordinates stay fixed at the shared scan. Express new poses in
+  // the smoother's coordinate system, including its current anchor estimate.
+  const Pose3 origin = smoother ? smoother->calculateEstimate<Pose3>(first) : Pose3();
   Values initial;
   std::vector<Pose3> relative;
   std::map<std::array<int64_t, 3>, std::vector<Observation>> cells;
   for (Key k = 0; k < count; ++k) {
     const Pose3 rel = k ? anchor.between(poses[k]) : Pose3();
     relative.push_back(rel);
-    initial.insert(k, rel);
+    initial.insert(first + k, origin.compose(rel));
     for (const auto& p : *scans[k]) {
       const Point3 x = rel.transformFrom(p);
       const auto cell = (x.array() / config.cell).floor().cast<int64_t>().eval();
@@ -110,7 +113,7 @@ void adjustGeometry(
     if ((d != 1 && d != 2) || group.size() <= size_t(d + 1)) continue;
     const double scale = group.size() / variance;
     auto factor = d == 1 ? Smart::Edge(scale) : Smart::Plane(scale);
-    for (const auto& obs : group) factor->add(*obs.local, obs.key);
+    for (const auto& obs : group) factor->add(*obs.local, first + obs.key);
     graph.add(factor);
     addInformation(group, mean, eig.eigenvectors(), d, relative, info);
     if (d == 1)
@@ -123,18 +126,32 @@ void adjustGeometry(
   const double before = graph.error(initial);
   double after = before;
   const bool observable = rank == info.cols();
-  size_t iterations = 0;
   if (observable) {
-    // Smart factors depend only on relative geometry. LM can choose a
-    // common rigid transform. Remove it exactly before updating the map.
-    LevenbergMarquardtOptimizer lm(graph, initial);
-    const Values result = lm.optimize();
-    iterations = lm.iterations();
+    Values added;
+    FixedLagSmoother::KeyTimestampMap times;
+    const bool start = !smoother;
+    for (Key k = start ? 0 : 1; k < count; ++k) {
+      added.insert(first + k, initial.at<Pose3>(first + k));
+      times.emplace(first + k, double(first + k));
+    }
+    NonlinearFactorGraph factors = graph;
+    if (start) {
+      // Relative geometry has a six-dimensional gauge. Only the first
+      // pose of a connected segment needs a prior to define coordinates.
+      smoother = std::make_unique<IncrementalFixedLagSmoother>(config.window - 1);
+      factors.addPrior(first, origin, noiseModel::Unit::Create(6));
+    }
+    smoother->update(factors, added, times);
+    const Values result = smoother->calculateEstimate();
     after = graph.error(result);
     if (!std::isfinite(after) || after > before) throw std::runtime_error("invalid geometry optimization");
-    const Pose3 origin = result.at<Pose3>(0);
-    for (Key k = 1; k < count; ++k) poses[k] = anchor.compose(origin.between(result.at<Pose3>(k)));
+    const Pose3 revised = result.at<Pose3>(first);
+    for (Key k = 1; k < count; ++k) poses[k] = anchor.compose(revised.between(result.at<Pose3>(first + k)));
+  } else {
+    // No full-rank link to the next anchor. Keep the frontend poses and
+    // start a new connected segment at the next observable window.
+    smoother.reset();
   }
   log << first << ',' << first + count - 1 << ',' << lines << ',' << planes << ',' << used << ',' << rank << ',' << info.cols() << ',' << observable
-      << ',' << iterations << ',' << std::setprecision(16) << before << ',' << after << '\n';
+      << ',' << observable << ',' << std::setprecision(16) << before << ',' << after << ',' << (smoother ? smoother->timestamps().size() : 0) << '\n';
 }

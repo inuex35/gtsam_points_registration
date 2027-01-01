@@ -130,13 +130,13 @@ class RegistrationTest(unittest.TestCase):
         exe = Path(__file__).parent.resolve() / "build/scan_map"
         with TemporaryDirectory() as d:
             path = Path(d)
-            cmd = [exe, d, "6", "icp", path / "ba", "--ba", "4", "1", "0.01"]
+            cmd = [exe, d, "12", "icp", path / "ba", "--ba", "4", "1", "0.01"]
             for case in ["full", "planar", "empty"]:
                 with self.subTest(case=case):
                     target = np.vstack(patches) if case == "full" else patches[0]
                     if case == "empty":
                         target = np.indices((4, 4, 4)).reshape(3, -1).T * 2.0 + 0.5
-                    for i in range(6):
+                    for i in range(12):
                         scan = target - [0.01 * i, 0, 0]
                         if case == "full":
                             scan += rng.normal(0, 0.002, scan.shape)
@@ -146,25 +146,27 @@ class RegistrationTest(unittest.TestCase):
                         windows = list(csv.DictReader(f))
                     self.assertEqual(
                         [(r["first"], r["last"]) for r in windows],
-                        [("0", "3"), ("3", "5")],
+                        [("0", "3"), ("3", "6"), ("6", "9"), ("9", "11")],
                     )
                     final = read(path / "ba.txt")
                     online = read(path / "ba_online.txt")
                     np.testing.assert_array_equal(final[0], np.eye(4))
                     np.testing.assert_allclose(
-                        final[:, 0, 3], np.arange(6) * 0.01, atol=0.005
+                        final[:, 0, 3], np.arange(12) * 0.01, atol=0.005
                     )
-                    np.testing.assert_array_equal(final[3], online[3])
+                    np.testing.assert_array_equal(final[3:10:3], online[3:10:3])
                     for r in windows:
                         if case == "full":
                             self.assertEqual((r["lines"], r["planes"]), ("1", "3"))
                             self.assertEqual(r["optimized"], "1")
+                            self.assertEqual(int(r["active_poses"]), 4)
                             self.assertLess(
                                 float(r["cost_after"]), float(r["cost_before"])
                             )
                             self.assertGreater(np.linalg.norm(final - online), 1e-7)
                         else:
                             self.assertEqual(r["optimized"], "0")
+                            self.assertEqual(int(r["active_poses"]), 0)
                             self.assertLess(int(r["rank"]), int(r["dof"]))
                             np.testing.assert_array_equal(final, online)
             bad = subprocess.run([*cmd, "--joint"], capture_output=True, check=False)

@@ -9,7 +9,7 @@
 #include <gtsam/slam/RegistrationFactor.h>
 #include <gtsam/linear/HessianFactor.h>
 #include <gtsam/nonlinear/Values.h>
-#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/ISAM2.h>
 #include <memory>
 #include <gtsam_points/features/covariance_estimation.hpp>
 #include <nanoflann.hpp>
@@ -288,6 +288,7 @@ class GeometrySLAM {
   std::vector<Pose3> trajectory;
   std::vector<Cloud> window;
   size_t fixedPoints = 0;
+  GeometrySmoother smoother;
 
 public:
   const Pose3& pose(Key key) const { return trajectory.at(key); }
@@ -301,7 +302,7 @@ public:
       std::vector<const Points*> scans;
       for (const auto& cloud : window) scans.push_back(&cloud.points);
       std::vector<Pose3> poses(trajectory.begin() + first, trajectory.end());
-      adjustGeometry(config, first, scans, poses, log);
+      smoother.update(config, first, scans, poses, log);
       std::copy(poses.begin(), poses.end(), trajectory.begin() + first);
       // The previous window already indexed the shared, fixed anchor.
       map.points.resize(fixedPoints);
@@ -318,7 +319,7 @@ public:
 };
 
 class RegistrationSLAM : private ScanHistory {
-  NonlinearFactorGraph graph;
+  ISAM2 isam;
   Values values;  // Key zero is a constant target and never enters Values.
 
 public:
@@ -341,6 +342,7 @@ public:
         const Matrix3 W = R.transpose() * matches[i].information * R;
         groups[target].push_back({clouds[target].points[j - offsets[target]], matches[i].source, 0.5 * (W + W.transpose())});
       }
+      NonlinearFactorGraph graph;
       for (auto& [target, pairs] : groups) {
         edges << target << ',' << source << ',' << pairs.size() << '\n';
         if (target == 0)
@@ -348,8 +350,10 @@ public:
         else
           graph.emplace_shared<RegistrationFactor>(target, source, std::move(pairs));
       }
-      values.insert(source, initial);
-      values = LevenbergMarquardtOptimizer(graph, values).optimize();
+      Values added;
+      added.insert(source, initial);
+      isam.update(graph, added);
+      values = isam.calculateEstimate();
     }
     append(scan);
     rebuild(map, [&](Key k) { return pose(k); });
@@ -407,7 +411,7 @@ int main(int argc, char** argv) try {
     online.exceptions(std::ios::failbit | std::ios::badbit);
     edges.open(std::string(argv[4]) + (joint ? "_edges.csv" : "_windows.csv"));
     online.open(std::string(argv[4]) + "_online.txt");
-    edges << (joint ? "target,source,matches\n" : "first,last,lines,planes,points,rank,dof,optimized,iterations,cost_before,cost_after\n");
+    edges << (joint ? "target,source,matches\n" : "first,last,lines,planes,points,rank,dof,optimized,updates,cost_before,cost_after,active_poses\n");
   }
   for (int i = 0; i < n; i++) {
     auto start = Clock::now();
