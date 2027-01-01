@@ -3,3 +3,7 @@
 build/*
 docs/html/*
 imgui.ini
+
+.pixi/
+# Resolve GTSAM on first use until both factors ship in the package.
+/pixi.lock
