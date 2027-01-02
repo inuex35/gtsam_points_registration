@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <gtsam/slam/RegistrationFactor.h>
 #include <gtsam/linear/HessianFactor.h>
+#include <gtsam/linear/LossFunctions.h>
 #include <gtsam/nonlinear/Values.h>
 #include <memory>
 #include <gtsam_points/features/covariance_estimation.hpp>
@@ -170,24 +171,20 @@ struct Diagnostics {
 // For a 3-D standard Cauchy, the radial CDF is
 // 2/pi * (atan(r) - r/(1+r*r)). Its squared median radius fixes the
 // conversion from a sample median to the squared scale parameter.
-void cauchyWeights(RegistrationFactor::Correspondences& matches, const std::vector<double>& distances) {
+double cauchyScale(std::vector<double>& squaredDistances) {
   constexpr double medianRadiusSquared = 5.127676810499494;
-  auto sorted = distances;
-  auto mid = sorted.begin() + sorted.size() / 2;
-  std::nth_element(sorted.begin(), mid, sorted.end());
-  const double median = sorted.size() % 2 ? *mid : 0.5 * *mid + 0.5 * *std::max_element(sorted.begin(), mid);
+  auto mid = squaredDistances.begin() + squaredDistances.size() / 2;
+  std::nth_element(squaredDistances.begin(), mid, squaredDistances.end());
+  const double median = squaredDistances.size() % 2 ? *mid : 0.5 * *mid + 0.5 * *std::max_element(squaredDistances.begin(), mid);
   // Limit the scale at floating-point resolution for coincident scans.
   constexpr double eps = std::numeric_limits<double>::epsilon();
   const double scale2 =
-    std::max({median / medianRadiusSquared, eps * eps * *std::max_element(mid, sorted.end()), std::numeric_limits<double>::min()});
-  // IRLS for log(1 + d^2 / scale^2), up to a common positive multiplier.
-  for (size_t i = 0; i < matches.size(); ++i) matches[i].information *= scale2 / (scale2 + distances[i]);
+    std::max({median / medianRadiusSquared, eps * eps * *std::max_element(mid, squaredDistances.end()), std::numeric_limits<double>::min()});
+  return std::sqrt(scale2);
 }
 
-RegistrationFactor::Correspondences
-matchScan(const Scan& scan, const Map& map, const Pose3& pose, std::vector<Map::Neighbor>& neighbors, bool cauchy) {
-  std::vector<double> distances;
-  if (cauchy) distances.resize(scan.source.size());
+RegistrationFactor::Correspondences matchScan(
+  const Scan& scan, const Map& map, const Pose3& pose, std::vector<Map::Neighbor>& neighbors, std::vector<double>* squaredDistances) {
   const Matrix3 R = pose.rotation().matrix();
   // Parallel searches only read the map. Keep input order for the serial
   // scale estimate and normal equations, independent of thread count.
@@ -205,26 +202,27 @@ matchScan(const Scan& scan, const Map& map, const Pose3& pose, std::vector<Map::
     const Matrix3 cov = map.covs[j] + R * scan.sourceCov[i] * R.transpose();
     const Matrix3 inverse = cov.inverse();
     const Matrix3 W = (inverse + inverse.transpose()) * 0.5;
-    if (cauchy) {
+    if (squaredDistances) {
       const Vector3 residual = world - map.points[j];
       const double d2 = residual.dot(W * residual);
       if (!(d2 >= 0) || !std::isfinite(d2)) failed = true;
-      distances[i] = d2;
+      (*squaredDistances)[i] = d2;
     }
     matches[i] = {map.points[j], p, W};
   }
   if (failed) throw std::runtime_error("no finite match");
-  if (cauchy) cauchyWeights(matches, distances);
   return matches;
 }
 
 Pose3 alignScan(const Scan& scan, const Map& map, Pose3 pose, Diagnostics& stats, bool cauchy) {
   std::vector<Map::Neighbor> neighbors(scan.source.size());
+  std::vector<double> squaredDistances(cauchy ? scan.source.size() : 0);
   constexpr double tolerance = 1e-4;
   for (int iteration = 0; iteration < 100; iteration++) {
-    auto matches = matchScan(scan, map, pose, neighbors, cauchy);
+    auto matches = matchScan(scan, map, pose, neighbors, cauchy ? &squaredDistances : nullptr);
     stats.hits = matches.size();
-    RegistrationFactor factor(Pose3(), 0, std::move(matches));
+    const auto kernel = cauchy ? noiseModel::mEstimator::Cauchy::Create(cauchyScale(squaredDistances)) : nullptr;
+    RegistrationFactor factor(Pose3(), 0, std::move(matches), kernel);
     Values state;
     state.insert(0, pose);
     const auto h = factor.linearize(state)->augmentedInformation();
